@@ -1,0 +1,3 @@
+# Type Path      Mode UID  GID Age Argument
+# Prepare runtime dir for OA socket.
+d /run/oa       0750 root oa  -   -

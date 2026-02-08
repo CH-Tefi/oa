@@ -1,0 +1,21 @@
+[Unit]
+Description=Order Assistant (OA)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/<USER>/Projekte/order_assistant
+ExecStart=/usr/bin/python3 oa.py run
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=2
+RuntimeDirectory=oa
+RuntimeDirectoryMode=0750
+# Optional dedicated service account:
+# User=oa
+# Group=oa
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

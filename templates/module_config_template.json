@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "log_level": "INFO",
+  "loop_interval_s": 1.0,
+  "dependency_policy": "strict",
+  "dependency_wait_timeout_s": 10
+}

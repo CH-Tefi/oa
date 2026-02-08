@@ -1,0 +1,1 @@
+"""OA plugin template package."""

@@ -1,0 +1,1 @@
+"""Example OA plugin package."""

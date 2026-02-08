@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oa-plugin-example-archiver"
+version = "0.1.0"
+description = "Example OA plugin module via entry points"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.entry-points."oa.modules"]
+archiver_plugin = "oa_plugin_example_archiver.archiver:create_module"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["oa_plugin_example_archiver*"]

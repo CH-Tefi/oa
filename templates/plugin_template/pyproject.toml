@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oa-plugin-template"
+version = "0.1.0"
+description = "Template for OA plugins"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["order-assistant", "packaging>=23.0"]
+
+[project.entry-points."oa.modules"]
+my_module = "oa_plugin_template.plugin:create_module"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0", "build>=1.2.0", "twine>=5.0.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["oa_plugin_template*"]

@@ -1,0 +1,4126 @@
+===== FILE: order_assistant/oa.py =====
+"""Order Assistant entry point."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import signal
+import sys
+import threading
+import time
+import importlib
+import inspect
+from pathlib import Path
+from typing import Any
+
+from oa_core.control_socket import (
+    ControlSocketServer,
+    parse_socket_mode,
+    resolve_control_socket_path,
+    send_command,
+)
+from oa_core.config_validator import (
+    report_exit_code,
+    render_report,
+    validate_all,
+)
+from oa_core.deprecations import warn_deprecated
+from oa_core.module_base import BaseModule
+from oa_core.module_contract import check_module_conformance
+from oa_core.module_discovery_local import discover_local_modules
+from oa_core.logbook import LogbookReader
+from oa_core.logging_setup import setup_logging
+from oa_core.module_manager import CommunicationManager
+from oa_core.registry import build_default_registry
+from oa_core.runtime import OARuntime
+from oa_core.state_tools import (
+    StateValidationResult,
+    fix_state_dict,
+    mask_secrets,
+    read_state,
+    strict_state_checks,
+    validate_state_dict,
+    write_state_atomic,
+)
+from oa_core.utils import read_json
+from oa_core.versioning import MODULE_API_VERSION, OA_VERSION
+
+LOG = logging.getLogger("oa")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="oa", description="Order Assistant (OA)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = sub.add_parser("run")
+    run_parser.add_argument("--socket", dest="socket_path", default=None)
+
+    ctl_parser = sub.add_parser("ctl")
+    ctl_parser.add_argument("--socket", dest="socket_path", default=None)
+    ctl_parser.add_argument(
+        "ctl_command",
+        choices=[
+            "list",
+            "status",
+            "diagnostics",
+            "logbook",
+            "store",
+            "installed",
+            "enable",
+            "disable",
+            "reload-config",
+            "upgrade",
+            "hot-reload",
+        ],
+    )
+    ctl_parser.add_argument("ctl_arg1", nargs="?")
+    ctl_parser.add_argument("ctl_arg2", nargs="?")
+    ctl_parser.add_argument("--ref", dest="store_ref", default=None)
+    ctl_parser.add_argument("--core", dest="show_core", action="store_true")
+    ctl_parser.add_argument("--no-enable", dest="no_enable", action="store_true")
+
+    diagnostics_parser = sub.add_parser("diagnostics")
+    diagnostics_parser.add_argument("--socket", dest="socket_path", default=None)
+    diagnostics_parser.add_argument("--module", dest="module_id", default=None)
+    diagnostics_parser.add_argument("--json", dest="json_output", action="store_true")
+    diagnostics_parser.add_argument("--watch", dest="watch_seconds", type=float, default=0.0)
+    diagnostics_parser.add_argument("--degraded-only", action="store_true")
+
+    logbook_parser = sub.add_parser("logbook")
+    logbook_parser.add_argument("--socket", dest="socket_path", default=None)
+    logbook_parser.add_argument("--tail", dest="tail", type=int, default=100)
+    logbook_parser.add_argument("--since-minutes", dest="since_minutes", type=float, default=None)
+    logbook_parser.add_argument("--module", dest="module_id", default=None)
+    logbook_parser.add_argument("--event", dest="event", default=None)
+    logbook_parser.add_argument("--json", dest="json_output", action="store_true")
+
+    validate_parser = sub.add_parser("validate-config")
+    validate_parser.add_argument("--module", dest="module_ids", action="append", default=None)
+    validate_parser.add_argument("--strict", action="store_true")
+    validate_parser.add_argument("--print-normalized", action="store_true")
+    validate_parser.add_argument("--json", dest="json_output", action="store_true")
+
+    validate_modules_parser = sub.add_parser("validate-modules")
+    validate_modules_parser.add_argument("--json", dest="json_output", action="store_true")
+
+    sub.add_parser("info")
+    sub.add_parser("version")
+
+    state_parser = sub.add_parser("state")
+    state_sub = state_parser.add_subparsers(dest="state_action", required=True)
+
+    state_dump = state_sub.add_parser("dump")
+    state_dump.add_argument("module_id")
+    state_dump.add_argument("--raw", action="store_true")
+    state_dump.add_argument("--module-only", action="store_true")
+    state_dump.add_argument("--meta-only", action="store_true")
+    state_dump.add_argument("--path", dest="path", default=None)
+
+    state_validate = state_sub.add_parser("validate")
+    state_validate.add_argument("module_id")
+    state_validate.add_argument("--strict", action="store_true")
+    state_validate.add_argument("--json", dest="json_output", action="store_true")
+    state_validate.add_argument("--fix", action="store_true")
+    state_validate.add_argument("--path", dest="path", default=None)
+
+    # Legacy direct mode for backward compatibility.
+    sub.add_parser("list")
+    status_parser = sub.add_parser("status")
+    status_parser.add_argument("module_id", nargs="?")
+    enable_parser = sub.add_parser("enable")
+    enable_parser.add_argument("module_id")
+    disable_parser = sub.add_parser("disable")
+    disable_parser.add_argument("module_id")
+    reload_parser = sub.add_parser("reload-config")
+    reload_parser.add_argument("module_id")
+    upgrade_parser = sub.add_parser("upgrade")
+    upgrade_parser.add_argument("module_id")
+    hot_reload_parser = sub.add_parser("hot-reload")
+    hot_reload_parser.add_argument("module_id")
+    return parser
+
+
+def run_command(manager: CommunicationManager, args: argparse.Namespace) -> dict[str, Any]:
+    if args.command == "list":
+        return manager.execute("list")
+    if args.command == "status":
+        return manager.execute("status", getattr(args, "module_id", None))
+    if args.command == "enable":
+        return manager.execute("enable", args.module_id)
+    if args.command == "disable":
+        return manager.execute("disable", args.module_id)
+    if args.command == "reload-config":
+        report = validate_all(
+            manager.store.config_dir,
+            only_modules=[args.module_id],
+            strict=False,
+            registry=manager.registry,
+        )
+        if report.errors:
+            raise ValueError(render_report(report, print_normalized=False))
+        return manager.execute("reload-config", args.module_id)
+    if args.command == "upgrade":
+        return manager.execute("upgrade", args.module_id)
+    if args.command == "hot-reload":
+        return manager.execute("hot-reload", args.module_id)
+    raise ValueError(f"unsupported command: {args.command}")
+
+
+def _apply_config_deprecations(
+    cfg: dict[str, Any],
+    *,
+    emit_event: Any | None = None,
+) -> dict[str, Any]:
+    updated = dict(cfg)
+    control_socket = dict(updated.get("control_socket") or {})
+    if "socket_path" in updated and "path" not in control_socket:
+        control_socket["path"] = str(updated["socket_path"])
+        warn_deprecated(
+            "config.socket_path",
+            "top-level key 'socket_path' is deprecated; use control_socket.path",
+            once_key="config:key:socket_path",
+            emit_event=emit_event,
+        )
+    if "socket_mode" in updated and "mode" not in control_socket:
+        control_socket["mode"] = str(updated["socket_mode"])
+        warn_deprecated(
+            "config.socket_mode",
+            "top-level key 'socket_mode' is deprecated; use control_socket.mode",
+            once_key="config:key:socket_mode",
+            emit_event=emit_event,
+        )
+    if "socket_group" in updated and "group" not in control_socket:
+        control_socket["group"] = str(updated["socket_group"])
+        warn_deprecated(
+            "config.socket_group",
+            "top-level key 'socket_group' is deprecated; use control_socket.group",
+            once_key="config:key:socket_group",
+            emit_event=emit_event,
+        )
+    if control_socket:
+        updated["control_socket"] = control_socket
+    return updated
+
+
+def _load_main_config(root: Path, *, emit_deprecation_warning: bool = True) -> tuple[dict[str, Any], Path]:
+    del emit_deprecation_warning
+    primary = root / "config" / "oa.json"
+    return read_json(primary, {}), primary
+
+
+def create_manager(root: Path) -> tuple[dict[str, Any], CommunicationManager]:
+    oa_config, config_path = _load_main_config(root, emit_deprecation_warning=False)
+    oa_config["_root_path"] = str(root)
+    setup_logging(oa_config)
+    runtime = OARuntime(oa_config)
+    emit = lambda payload: runtime.event_bus.publish("runtime.deprecated", payload, source="core")
+    oa_config = _apply_config_deprecations(oa_config, emit_event=emit)
+    modules_cfg = dict(oa_config.get("modules") or {})
+    module_sources = {
+        str(module_id): str(source)
+        for module_id, source in dict(modules_cfg.get("sources") or {}).items()
+    }
+    module_dependencies = dict(modules_cfg.get("dependencies") or {})
+    manager = CommunicationManager(
+        registry=build_default_registry(),
+        config_dir=root / "config",
+        state_dir=root / "state",
+        runtime=runtime,
+        registry_cfg=dict(oa_config.get("registry") or {}),
+        store_cfg={
+            "repo_url": dict(oa_config.get("store") or {}).get("repo_url"),
+            "branch": dict(oa_config.get("store") or {}).get("branch", "main"),
+            "cache_dir": dict(oa_config.get("store") or {}).get("cache_dir"),
+            "refresh_ttl_s": dict(oa_config.get("store") or {}).get("refresh_ttl_s", 300),
+            "install_mode": dict(oa_config.get("store") or {}).get("install_mode", "wheel"),
+            "trust": dict(oa_config.get("store") or {}).get("trust", "pinned"),
+            "allow_systemd_restart": dict(oa_config.get("store") or {}).get("allow_systemd_restart", False),
+        },
+        local_modules_cfg={
+            "enabled": bool(dict(modules_cfg).get("local_enabled", False)),
+            "package": str(dict(modules_cfg).get("local_package", "modules_local")),
+        },
+        module_sources=module_sources,
+        module_dependencies=module_dependencies,
+    )
+    return oa_config, manager
+
+
+def run_daemon(root: Path, args: argparse.Namespace) -> int:
+    oa_config, manager = create_manager(root)
+    startup_cfg = dict(oa_config.get("startup") or {})
+    if bool(startup_cfg.get("validate_config", False)):
+        preflight = validate_all(
+            root / "config",
+            only_modules=list(oa_config.get("enabled_modules", [])),
+            strict=False,
+            registry=manager.registry,
+        )
+        if preflight.errors:
+            LOG.error("startup config validation failed")
+            LOG.error("\n%s", render_report(preflight))
+            manager.runtime.close()
+            return 2
+
+    registry_cfg = dict(oa_config.get("registry") or {})
+    restore_on_start = bool(registry_cfg.get("restore_on_start", False))
+    enabled_modules = list(oa_config.get("enabled_modules", []))
+    if restore_on_start:
+        restored = manager.restore_enabled_modules()
+        if restored:
+            LOG.info("restored enabled modules from registry: %s", restored)
+        else:
+            manager.start_enabled(enabled_modules)
+    else:
+        manager.start_enabled(enabled_modules)
+
+    control_cfg = dict(oa_config.get("control_socket") or {})
+    configured_path = args.socket_path if args.socket_path else control_cfg.get("path")
+    socket_path = resolve_control_socket_path(root, configured_path)
+    socket_mode = parse_socket_mode(control_cfg.get("mode"), default=0o660)
+    socket_group = control_cfg.get("group")
+    if socket_group is not None and str(socket_group).strip() == "":
+        socket_group = None
+
+    stop_event = threading.Event()
+    server = ControlSocketServer(
+        manager=manager,
+        socket_path=socket_path,
+        stop_event=stop_event,
+        socket_mode=socket_mode,
+        socket_group=str(socket_group) if socket_group else None,
+    )
+    server.start()
+    LOG.info("oa daemon started with control socket: %s", socket_path)
+
+    def handle_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    try:
+        while not stop_event.is_set():
+            time.sleep(0.5)
+        return 0
+    finally:
+        server.stop()
+        manager.stop_all()
+        manager.runtime.close()
+        LOG.info("oa daemon stopped")
+
+
+def run_ctl(root: Path, args: argparse.Namespace) -> int:
+    oa_config, _ = _load_main_config(root)
+    oa_config = _apply_config_deprecations(oa_config)
+    control_cfg = dict(oa_config.get("control_socket") or {})
+    configured_path = args.socket_path if args.socket_path else control_cfg.get("path")
+    socket_path = resolve_control_socket_path(root, configured_path)
+
+    payload: dict[str, Any] = {}
+    module_id = args.ctl_arg1
+    ctl_command = str(args.ctl_command)
+    if ctl_command == "store":
+        store_action = str(args.ctl_arg1 or "").strip().lower()
+        store_target = args.ctl_arg2
+        if store_action == "list":
+            payload = {"cmd": "store_list"}
+        elif store_action == "refresh":
+            payload = {"cmd": "store_refresh"}
+        elif store_action == "install":
+            if store_target is None:
+                print("module_id is required for ctl store install")
+                return 2
+            payload = {
+                "cmd": "store_install",
+                "module_id": store_target,
+                "ref": args.store_ref,
+                "enable": not bool(args.no_enable),
+            }
+        elif store_action == "remove":
+            if store_target is None:
+                print("module_id is required for ctl store remove")
+                return 2
+            payload = {"cmd": "store_remove", "module_id": store_target}
+        elif store_action == "upgrade":
+            payload = {"cmd": "store_upgrade", "ref": args.store_ref}
+            if store_target is not None:
+                payload["module_id"] = store_target
+        else:
+            print("unsupported ctl store action; use list|refresh|install|remove|upgrade")
+            return 2
+    elif ctl_command == "installed":
+        payload = {"cmd": "installed_list"}
+    elif ctl_command == "list":
+        payload = {"cmd": "list", "include_core": bool(args.show_core)}
+    elif ctl_command == "status":
+        payload = {"cmd": "status"}
+        if module_id is not None:
+            payload["module_id"] = module_id
+    elif ctl_command == "enable":
+        if module_id is None:
+            print("module_id is required for ctl enable")
+            return 2
+        payload = {"cmd": "module_enable", "module_id": module_id}
+    elif ctl_command == "disable":
+        if module_id is None:
+            print("module_id is required for ctl disable")
+            return 2
+        payload = {"cmd": "module_disable", "module_id": module_id}
+    elif ctl_command == "upgrade":
+        payload = {"cmd": "module_upgrade"}
+        if module_id is not None:
+            payload["module_id"] = module_id
+    else:
+        payload = {"cmd": ctl_command}
+        if module_id is not None:
+            payload["module_id"] = module_id
+    try:
+        response = send_command(socket_path, payload)
+    except RuntimeError as exc:
+        LOG.warning("control socket unavailable, fallback to local execution: %s", exc)
+        _, manager = create_manager(root)
+        try:
+            cmd = str(payload.get("cmd"))
+            fallback_module_id = payload.get("module_id")
+            options = {
+                key: value for key, value in payload.items() if key not in {"cmd", "module_id"} and value is not None
+            }
+            result = manager.execute(cmd, fallback_module_id, **options)
+            response = {"ok": True, "result": result, "fallback": "local"}
+        except Exception as local_exc:
+            response = {"ok": False, "error": str(local_exc), "fallback": "local"}
+        finally:
+            manager.stop_all()
+            manager.runtime.close()
+
+    if response.get("ok") is True:
+        print(json.dumps(response, indent=2, sort_keys=True))
+        return 0
+    print(json.dumps(response, indent=2, sort_keys=True))
+    return 1
+
+
+def _format_age(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    return f"{seconds:.1f}"
+
+
+def _counters_summary(counters: dict[str, Any] | None) -> str:
+    if not counters:
+        return "-"
+    items = sorted(counters.items(), key=lambda item: item[0])[:3]
+    return ",".join([f"{key}={value}" for key, value in items])
+
+
+def format_diagnostics_table(modules: dict[str, Any]) -> str:
+    now = time.time()
+    headers = [
+        "module_id",
+        "enabled",
+        "running",
+        "health",
+        "last_heartbeat_age_s",
+        "last_error_age_s",
+        "last_cycle_ms",
+        "avg_cycle_ms",
+        "counters_summary",
+    ]
+    rows: list[list[str]] = []
+    for module_id in sorted(modules.keys()):
+        payload = modules[module_id]
+        diagnostics = payload.get("diagnostics") or {}
+        heartbeat_ts = float(diagnostics.get("last_heartbeat_ts") or 0.0)
+        error_ts = float(diagnostics.get("last_error_ts") or 0.0)
+        heartbeat_age = now - heartbeat_ts if heartbeat_ts > 0 else None
+        error_age = now - error_ts if error_ts > 0 else None
+        rows.append(
+            [
+                module_id,
+                str(bool(payload.get("enabled", False))).lower(),
+                str(bool(payload.get("running", False))).lower(),
+                str(diagnostics.get("health", "unknown")),
+                _format_age(heartbeat_age),
+                _format_age(error_age),
+                "-" if diagnostics.get("last_cycle_ms") is None else f"{float(diagnostics.get('last_cycle_ms')):.2f}",
+                "-" if diagnostics.get("avg_cycle_ms") is None else f"{float(diagnostics.get('avg_cycle_ms')):.2f}",
+                _counters_summary(diagnostics.get("counters")),
+            ]
+        )
+
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for idx, value in enumerate(row):
+            widths[idx] = max(widths[idx], len(value))
+
+    def _format_row(row: list[str]) -> str:
+        return " | ".join([value.ljust(widths[idx]) for idx, value in enumerate(row)])
+
+    if not rows:
+        return _format_row(headers) + "\n(no modules)"
+    lines = [_format_row(headers)]
+    lines.extend([_format_row(row) for row in rows])
+    return "\n".join(lines)
+
+
+def _select_socket_path(root: Path, socket_override: str | None) -> Path:
+    oa_config, _ = _load_main_config(root)
+    oa_config = _apply_config_deprecations(oa_config)
+    control_cfg = dict(oa_config.get("control_socket") or {})
+    configured_path = socket_override if socket_override else control_cfg.get("path")
+    return resolve_control_socket_path(root, configured_path)
+
+
+def _logbook_path(root: Path) -> Path:
+    oa_config, _ = _load_main_config(root)
+    oa_config = _apply_config_deprecations(oa_config)
+    logbook_cfg = dict(oa_config.get("logbook") or {})
+    path = Path(str(logbook_cfg.get("path", "state/events.log")))
+    if not path.is_absolute():
+        path = root / path
+    return path
+
+
+def format_logbook_text(entries: list[dict[str, Any]]) -> str:
+    if not entries:
+        return "(no logbook entries)"
+    lines: list[str] = []
+    for entry in entries:
+        ts = float(entry.get("ts", 0.0))
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts > 0 else "-"
+        level = str(entry.get("level", "INFO"))
+        event_type = str(entry.get("event_type", "-"))
+        module_id = str(entry.get("module_id") or "-")
+        message = str(entry.get("message", ""))
+        lines.append(f"{ts_str} {level} {event_type} {module_id} {message}")
+    return "\n".join(lines)
+
+
+def run_diagnostics(root: Path, args: argparse.Namespace) -> int:
+    socket_path = _select_socket_path(root, args.socket_path)
+
+    def _fetch_once() -> tuple[bool, dict[str, Any] | str]:
+        payload: dict[str, Any] = {"cmd": "diagnostics"}
+        if args.module_id:
+            payload["module_id"] = args.module_id
+        try:
+            response = send_command(socket_path, payload)
+        except RuntimeError as exc:
+            return False, str(exc)
+        if response.get("ok") is not True:
+            return False, str(response.get("error", "diagnostics failed"))
+        modules = dict(response.get("result", {}).get("modules") or {})
+        if args.module_id:
+            modules = {args.module_id: modules.get(args.module_id, {})}
+        if args.degraded_only:
+            modules = {
+                module_id: payload
+                for module_id, payload in modules.items()
+                if (payload.get("diagnostics") or {}).get("health") != "ok"
+            }
+        runtime_metrics = dict(response.get("result", {}).get("runtime") or {})
+        return True, {"modules": modules, "runtime": runtime_metrics}
+
+    watch_seconds = float(args.watch_seconds or 0.0)
+    if watch_seconds <= 0:
+        ok, payload = _fetch_once()
+        if not ok:
+            print(str(payload))
+            return 2
+        modules = payload["modules"] if isinstance(payload, dict) else {}
+        runtime_metrics = payload.get("runtime", {}) if isinstance(payload, dict) else {}
+        if args.json_output:
+            print(json.dumps({"modules": modules, "runtime": runtime_metrics}, indent=2, sort_keys=True))
+        else:
+            print(format_diagnostics_table(modules))
+            if runtime_metrics:
+                print("")
+                print(f"runtime: {json.dumps(runtime_metrics, sort_keys=True)}")
+        return 0
+
+    try:
+        while True:
+            ok, payload = _fetch_once()
+            if not ok:
+                print(str(payload))
+                return 2
+            modules = payload["modules"] if isinstance(payload, dict) else {}
+            runtime_metrics = payload.get("runtime", {}) if isinstance(payload, dict) else {}
+            print(f"--- diagnostics {time.strftime('%Y-%m-%d %H:%M:%S')} ---")
+            if args.json_output:
+                print(json.dumps({"modules": modules, "runtime": runtime_metrics}, indent=2, sort_keys=True))
+            else:
+                print(format_diagnostics_table(modules))
+                if runtime_metrics:
+                    print("")
+                    print(f"runtime: {json.dumps(runtime_metrics, sort_keys=True)}")
+            time.sleep(max(0.2, watch_seconds))
+    except KeyboardInterrupt:
+        return 0
+
+
+def run_logbook(root: Path, args: argparse.Namespace) -> int:
+    socket_path = _select_socket_path(root, args.socket_path)
+    payload: dict[str, Any] = {"cmd": "logbook", "tail": int(args.tail)}
+    if args.module_id:
+        payload["module_id"] = args.module_id
+    if args.event:
+        payload["event"] = args.event
+    if args.since_minutes is not None:
+        payload["since_minutes"] = float(args.since_minutes)
+
+    entries: list[dict[str, Any]]
+    try:
+        response = send_command(socket_path, payload)
+        if response.get("ok") is not True:
+            print(str(response.get("error", "logbook query failed")))
+            return 2
+        entries = list(response.get("result", {}).get("entries") or [])
+    except RuntimeError:
+        reader = LogbookReader(_logbook_path(root))
+        since_ts = None
+        if args.since_minutes is not None:
+            since_ts = time.time() - float(args.since_minutes) * 60.0
+        entries = reader.tail(
+            n=int(args.tail),
+            module_id=args.module_id,
+            event=args.event,
+            since_ts=since_ts,
+        )
+
+    if args.json_output:
+        print(json.dumps({"entries": entries}, indent=2, sort_keys=True))
+    else:
+        print(format_logbook_text(entries))
+    return 0
+
+
+def _state_path(root: Path, module_id: str, path_override: str | None) -> Path:
+    if path_override:
+        return Path(path_override).resolve()
+    return (root / "state" / f"{module_id}.json").resolve()
+
+
+def run_state_dump(root: Path, args: argparse.Namespace) -> int:
+    path = _state_path(root, str(args.module_id), args.path)
+    if not path.exists():
+        print(f"state file not found: {path}")
+        return 2
+    try:
+        if bool(args.raw):
+            print(path.read_text(encoding="utf-8"), end="")
+            return 0
+        payload = read_state(path)
+    except Exception as exc:
+        print(f"failed to read state: {exc}")
+        return 2
+
+    if bool(args.module_only) and bool(args.meta_only):
+        print("invalid options: --module-only and --meta-only are mutually exclusive")
+        return 2
+
+    output: Any = payload
+    if bool(args.module_only):
+        output = payload.get("module_state", {})
+    elif bool(args.meta_only):
+        output = {key: value for key, value in payload.items() if key != "module_state"}
+
+    output = mask_secrets(output)
+    print(json.dumps(output, indent=2, sort_keys=True))
+    return 0
+
+
+def _state_exit_code(result: StateValidationResult, *, strict: bool) -> int:
+    if result.errors:
+        return 2
+    if result.warnings:
+        return 2 if strict else 1
+    return 0
+
+
+def run_state_validate(root: Path, args: argparse.Namespace) -> int:
+    path = _state_path(root, str(args.module_id), args.path)
+    if not path.exists():
+        output = {"ok": False, "warnings": [], "errors": [f"state file not found: {path}"]}
+        if bool(args.json_output):
+            print(json.dumps(output, indent=2, sort_keys=True))
+        else:
+            print(output["errors"][0])
+        return 2
+    try:
+        payload = read_state(path)
+    except Exception as exc:
+        output = {"ok": False, "warnings": [], "errors": [f"failed to read state: {exc}"]}
+        if bool(args.json_output):
+            print(json.dumps(output, indent=2, sort_keys=True))
+        else:
+            print(output["errors"][0])
+        return 2
+
+    if bool(args.fix):
+        fixed = fix_state_dict(payload)
+        if fixed != payload:
+            write_state_atomic(path, fixed)
+            payload = fixed
+
+    result = validate_state_dict(payload)
+    strict_issues = strict_state_checks(payload)
+    if bool(args.strict):
+        result.errors.extend(strict_issues)
+    else:
+        result.warnings.extend(strict_issues)
+    result.ok = len(result.errors) == 0
+
+    if bool(args.json_output):
+        print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    else:
+        print(f"state validate: {'OK' if result.ok else 'ERROR'}")
+        for warning in result.warnings:
+            print(f"warning: {warning}")
+        for err in result.errors:
+            print(f"error: {err}")
+        print(f"summary: warnings={len(result.warnings)} errors={len(result.errors)}")
+
+    return _state_exit_code(result, strict=bool(args.strict))
+
+
+def run_info(root: Path) -> int:
+    oa_config, config_path = _load_main_config(root)
+    oa_config = _apply_config_deprecations(oa_config)
+    control_cfg = dict(oa_config.get("control_socket") or {})
+    socket_path = resolve_control_socket_path(root, control_cfg.get("path"))
+    payload = {
+        "oa_version": OA_VERSION,
+        "module_api_version": MODULE_API_VERSION,
+        "python_version": sys.version.split()[0],
+        "config_path": str(config_path),
+        "socket_path": str(socket_path),
+    }
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.command == "run":
+        return run_daemon(root, args)
+    if args.command == "ctl":
+        return run_ctl(root, args)
+    if args.command == "diagnostics":
+        return run_diagnostics(root, args)
+    if args.command == "logbook":
+        return run_logbook(root, args)
+    if args.command == "state":
+        if args.state_action == "dump":
+            return run_state_dump(root, args)
+        if args.state_action == "validate":
+            return run_state_validate(root, args)
+        return 2
+    if args.command in {"info", "version"}:
+        return run_info(root)
+    if args.command == "validate-config":
+        report = validate_all(
+            root / "config",
+            only_modules=args.module_ids,
+            strict=bool(args.strict),
+            registry=build_default_registry(),
+        )
+        if args.json_output:
+            print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+        else:
+            print(render_report(report, print_normalized=bool(args.print_normalized)))
+        return report_exit_code(report, strict=bool(args.strict))
+    if args.command == "validate-modules":
+        module_ids = discover_local_modules("modules_local")
+        report: dict[str, Any] = {"contract_version": 1, "modules": {}, "ok": True}
+        for module_id in module_ids:
+            errors: list[str] = []
+            warnings: list[str] = []
+            try:
+                module_obj = importlib.import_module(f"modules.{module_id}")
+                candidate: Any = None
+                if hasattr(module_obj, "create_module") and callable(getattr(module_obj, "create_module")):
+                    factory = getattr(module_obj, "create_module")
+                    try:
+                        candidate = factory(module_id=module_id, runtime=None, config={})
+                    except TypeError:
+                        try:
+                            candidate = factory(runtime=None, config={})
+                        except TypeError:
+                            candidate = factory()
+                else:
+                    for _, cls in inspect.getmembers(module_obj, inspect.isclass):
+                        if cls is BaseModule:
+                            continue
+                        if not issubclass(cls, BaseModule):
+                            continue
+                        if cls.__module__ != module_obj.__name__:
+                            continue
+                        candidate = cls()
+                        break
+                if candidate is None:
+                    raise ValueError("no module class/factory found")
+                result = check_module_conformance(candidate)
+                errors.extend(result.errors)
+                warnings.extend(result.warnings)
+            except Exception as exc:
+                errors.append(str(exc))
+
+            module_ok = len(errors) == 0
+            if not module_ok:
+                report["ok"] = False
+            report["modules"][module_id] = {"ok": module_ok, "errors": errors, "warnings": warnings}
+
+        if args.json_output:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            print(f"contract_version: {report['contract_version']}")
+            for module_id in sorted(report["modules"].keys()):
+                item = report["modules"][module_id]
+                state = "OK" if item["ok"] else "ERROR"
+                print(f"module {module_id}: {state}")
+                for err in item["errors"]:
+                    print(f"  error: {err}")
+                for warning in item["warnings"]:
+                    print(f"  warning: {warning}")
+            print(f"summary: modules={len(report['modules'])} ok={report['ok']}")
+        return 0 if report["ok"] else 2
+
+    oa_config, manager = create_manager(root)
+    manager.start_enabled(list(oa_config.get("enabled_modules", [])))
+
+    try:
+        result = run_command(manager, args)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    except Exception as exc:
+        LOG.exception("command failed")
+        print(json.dumps({"error": str(exc)}, indent=2, sort_keys=True))
+        return 1
+    finally:
+        manager.stop_all()
+        manager.runtime.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+===== FILE: order_assistant/oa_core/module_manager.py =====
+"""Module manager with hot-load, config reload and upgrade flow."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import inspect
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .config_store import ConfigStore
+from .deprecations import warn_deprecated
+from .exceptions import ModuleConfigError, ModuleLoadError, ModuleUpgradeError, PluginCompatibilityError
+from .logging_setup import parse_log_level
+from .manifest import ModuleManifest
+from .module_base import BaseModule
+from .plugin_discovery import PluginSpec, discover_plugins
+from .registry import ModuleRegistry, RegistryStore
+from .runtime import OARuntime
+from .store_repo import GitStore, is_newer_version
+from .upgrade_context import UpgradeContext
+from .utils import now_iso, now_ts
+from .versioning import OA_VERSION, MODULE_API_VERSION
+
+log = logging.getLogger("oa.manager")
+
+
+class ModuleManager:
+    """Runtime orchestrator for module lifecycle, hot-load and upgrades."""
+
+    def __init__(
+        self,
+        *,
+        registry: ModuleRegistry,
+        config_dir: Path,
+        state_dir: Path,
+        runtime: OARuntime | None = None,
+        registry_cfg: dict[str, Any] | None = None,
+        store_cfg: dict[str, Any] | None = None,
+        local_modules_cfg: dict[str, Any] | None = None,
+        module_sources: dict[str, str] | None = None,
+        module_dependencies: dict[str, Any] | None = None,
+        plugin_group: str = "oa.modules",
+    ) -> None:
+        self.registry = registry
+        self.store = ConfigStore(config_dir=config_dir, state_dir=state_dir)
+        self._modules: dict[str, BaseModule] = {}
+        self._module_meta: dict[str, dict[str, Any]] = {}
+        self._module_manifests: dict[str, ModuleManifest] = {}
+        self._dependency_runtime_status: dict[str, dict[str, Any]] = {}
+        self._state_schema_versions: dict[str, int] = {}
+        self._lock = threading.RLock()
+        self.runtime = runtime or OARuntime({"event_bus": {"enabled": False}, "services": {"async_call": False}})
+        self.runtime.set_manager(self)
+        self._plugin_group = plugin_group
+        self._plugins: dict[str, PluginSpec] = discover_plugins(group=self._plugin_group)
+        local_cfg = local_modules_cfg if local_modules_cfg is not None else {"enabled": True, "package": "modules"}
+        self._local_modules_enabled = bool(dict(local_cfg).get("enabled", False))
+        self._local_modules_package = str(dict(local_cfg).get("package", "modules_local")).strip() or "modules_local"
+        self._module_sources = {
+            str(module_id): str(source).strip().lower()
+            for module_id, source in dict(module_sources or {}).items()
+        }
+        self._module_dependencies = self._normalize_dependencies(module_dependencies or {})
+
+        registry_cfg = dict(registry_cfg or {})
+        registry_enabled = bool(registry_cfg.get("enabled", True))
+        registry_path = Path(registry_cfg.get("path", str(state_dir / "registry.json")))
+        if not registry_path.is_absolute():
+            registry_path = state_dir.parent / registry_path
+        self.registry_store = RegistryStore(
+            registry_path,
+            enabled=registry_enabled,
+            persist_interval_seconds=float(registry_cfg.get("persist_interval_seconds", 5.0)),
+        )
+        self._store_cfg = dict(store_cfg or {})
+        cache_dir_value = self._store_cfg.get("cache_dir", str(registry_path.parent / "store_cache"))
+        cache_dir = Path(str(cache_dir_value))
+        if not cache_dir.is_absolute():
+            cache_dir = state_dir.parent / cache_dir
+        repo_url = str(self._store_cfg.get("repo_url", "") or "").strip()
+        self._git_store: GitStore | None = None
+        if repo_url:
+            self._git_store = GitStore(
+                repo_url=repo_url,
+                branch=str(self._store_cfg.get("branch", "main")),
+                cache_dir=cache_dir,
+                refresh_ttl_s=int(self._store_cfg.get("refresh_ttl_s", 300)),
+                install_mode=str(self._store_cfg.get("install_mode", "wheel")),
+                trust=str(self._store_cfg.get("trust", "pinned")),
+            )
+        self._allow_systemd_restart = bool(self._store_cfg.get("allow_systemd_restart", False))
+
+    def get_loaded_module(self, module_id: str) -> BaseModule | None:
+        with self._lock:
+            return self._modules.get(module_id)
+
+    def load_module(self, module_id: str, hot_reload: bool = False) -> BaseModule:
+        with self._lock:
+            config_file = self._config_file_for(module_id)
+            config = self.store.load_module_config(config_file)
+            source, plugin_spec = self._resolve_source(module_id, refresh_plugins=hot_reload)
+            self._module_meta[module_id] = self._source_info(module_id, source, plugin_spec)
+
+            try:
+                if source == "local":
+                    module = self._load_local_module(module_id, config, hot_reload=hot_reload)
+                else:
+                    module = self._load_plugin_module(module_id, config, plugin_spec=plugin_spec)
+            except Exception as exc:
+                raise ModuleLoadError(f"failed to load {module_id}: {exc}") from exc
+
+            if not isinstance(module, BaseModule):
+                raise ModuleLoadError(f"{module_id} does not inherit BaseModule")
+            self._ensure_module_identity(module, module_id)
+
+            module.set_manager(self)
+            module.set_runtime(self.runtime)
+            try:
+                module.reload_config(config)
+            except Exception as exc:
+                self._record_error(module_id, exc)
+                raise ModuleConfigError(f"invalid config for {module_id}: {exc}") from exc
+            self._apply_module_log_level(module_id, config)
+
+            persisted = self._load_and_migrate_state(module_id, module)
+            module.import_state(persisted.get("module_state") or {})
+            self._modules[module_id] = module
+            self._module_meta[module_id] = self._source_info(module_id, source, plugin_spec)
+            self._module_manifests[module_id] = self._merged_manifest(module_id, module)
+            module.on_load()
+            manifest = self._module_manifests[module_id]
+            if manifest.deprecated:
+                warn_deprecated(
+                    f"module.{module_id}",
+                    manifest.deprecation_note or f"module {module_id} is deprecated",
+                    once_key=f"module-deprecated:{module_id}",
+                    emit_event=lambda payload: self._emit_event(
+                        "runtime.deprecated",
+                        {"module_id": module_id, **payload},
+                    ),
+                )
+            if source == "plugin":
+                metadata = plugin_spec.plugin_metadata if plugin_spec is not None else {}
+                self._emit_event(
+                    "plugin.loaded",
+                    {
+                        "module_id": module_id,
+                        "plugin_version": (plugin_spec.plugin_metadata or {}).get("plugin_version")
+                        if plugin_spec is not None
+                        else None,
+                    },
+                )
+            self._save_state(module_id, module, old_state=persisted)
+            self._update_registry_from_module(module_id, module, enabled=module.is_enabled)
+            return module
+
+    def unload_module(self, module_id: str) -> None:
+        with self._lock:
+            module = self._modules.get(module_id)
+            if module is None:
+                return
+            module.stop()
+            self._cleanup_module(module)
+            self._save_state(module_id, module)
+            self._modules.pop(module_id, None)
+            self.registry_store.update_module(
+                module_id,
+                enabled=False,
+                running=False,
+                last_stop_ts=now_ts(),
+                last_error=module.status().get("last_error") or None,
+            )
+            self._emit_event("module.stopped", {"module_id": module_id})
+            self._emit_event("module.disabled", {"module_id": module_id})
+
+    def enable_module(self, module_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self._enable_module_internal(module_id, chain=[])
+
+    def _enable_module_internal(self, module_id: str, *, chain: list[str]) -> dict[str, Any]:
+        if module_id in chain:
+            cycle = " -> ".join(chain + [module_id])
+            raise ModuleLoadError(f"dependency cycle detected: {cycle}")
+        module = self._modules.get(module_id) or self.load_module(module_id)
+        deps = self._dependency_info(module_id, module=module)
+        policy = str(deps.get("policy_applied", "strict"))
+        next_chain = chain + [module_id]
+        modules_required_missing: list[str] = []
+        modules_optional_missing: list[str] = []
+        services_required_missing: list[str] = []
+        services_optional_missing: list[str] = []
+        waited_s = 0.0
+
+        # Module-dependencies influence start order and enable cascade.
+        for required_id in deps["requires_modules"]:
+            if not self._is_known_module(required_id):
+                modules_required_missing.append(required_id)
+                continue
+            required_module = self._modules.get(required_id)
+            if required_module is None or not bool(required_module.status()["running"]):
+                self._enable_module_internal(required_id, chain=next_chain)
+
+        for optional_id in deps["optional_modules"]:
+            if not self._is_known_module(optional_id):
+                modules_optional_missing.append(optional_id)
+                log.warning(
+                    "optional dependency %s for module %s is unknown; continuing",
+                    optional_id,
+                    module_id,
+                )
+                continue
+            optional_module = self._modules.get(optional_id)
+            if optional_module is not None and bool(optional_module.status()["running"]):
+                continue
+            try:
+                self._enable_module_internal(optional_id, chain=next_chain)
+            except Exception as exc:
+                modules_optional_missing.append(optional_id)
+                log.warning(
+                    "optional dependency %s for module %s failed to enable: %s",
+                    optional_id,
+                    module_id,
+                    exc,
+                )
+
+        # Service-dependencies do not affect topo-order directly.
+        required_services = list(deps["requires_services"])
+        optional_services = list(deps["optional_services"])
+        start_wait = time.time()
+        timeout_s = float(deps.get("dependency_wait_timeout_s", 0.0))
+        while True:
+            available = self._available_services()
+            services_required_missing = [name for name in required_services if name not in available]
+            if not services_required_missing:
+                break
+            if timeout_s <= 0:
+                break
+            elapsed = time.time() - start_wait
+            if elapsed >= timeout_s:
+                break
+            time.sleep(0.1)
+        waited_s = max(0.0, time.time() - start_wait)
+        available = self._available_services()
+        services_required_missing = [name for name in required_services if name not in available]
+        services_optional_missing = [name for name in optional_services if name not in available]
+
+        if modules_required_missing:
+            if policy == "strict":
+                raise ModuleLoadError(
+                    f"module {module_id} missing required modules: {modules_required_missing}"
+                )
+        if services_required_missing:
+            if policy == "strict":
+                raise ModuleLoadError(
+                    f"module {module_id} missing required services: {services_required_missing}"
+                )
+
+        dependency_status = {
+            "modules": {
+                "required": list(deps["requires_modules"]),
+                "optional": list(deps["optional_modules"]),
+                "required_missing": sorted(set(modules_required_missing)),
+                "optional_missing": sorted(set(modules_optional_missing)),
+            },
+            "services": {
+                "required": list(required_services),
+                "optional": list(optional_services),
+                "required_missing": sorted(set(services_required_missing)),
+                "optional_missing": sorted(set(services_optional_missing)),
+            },
+            "policy_applied": policy,
+            "waited_s": round(waited_s, 3),
+        }
+        self._dependency_runtime_status[module_id] = dependency_status
+
+        try:
+            module.start()
+            self._save_state(module_id, module)
+            self._update_registry_from_module(
+                module_id,
+                module,
+                enabled=True,
+                running=True,
+                last_start_ts=now_ts(),
+            )
+            self._emit_event("module.enabled", {"module_id": module_id})
+            self._emit_event("module.started", {"module_id": module_id})
+            payload = module.status()
+            payload = self._with_source_details(module_id, payload)
+            return payload
+        except PluginCompatibilityError as exc:
+            self.registry_store.update_module(
+                module_id,
+                enabled=True,
+                running=False,
+                last_error=str(exc),
+                last_error_ts=now_ts(),
+            )
+            self._emit_event("plugin.incompatible", {"module_id": module_id, "reason": str(exc)})
+            raise
+        except Exception as exc:
+            self._record_error(module_id, exc)
+            raise
+
+    def disable_module(self, module_id: str) -> dict[str, Any]:
+        with self._lock:
+            try:
+                module = self._modules.get(module_id) or self.load_module(module_id)
+                module.stop()
+                self._save_state(module_id, module)
+                self._update_registry_from_module(
+                    module_id,
+                    module,
+                    enabled=False,
+                    running=False,
+                    last_stop_ts=now_ts(),
+                )
+                self._emit_event("module.stopped", {"module_id": module_id})
+                self._emit_event("module.disabled", {"module_id": module_id})
+                payload = module.status()
+                payload = self._with_source_details(module_id, payload)
+                return payload
+            except Exception as exc:
+                self._record_error(module_id, exc)
+                raise
+
+    def reload_config(self, module_id: str) -> dict[str, Any]:
+        with self._lock:
+            try:
+                module = self._modules.get(module_id) or self.load_module(module_id)
+                config_file = self._config_file_for(module_id)
+                config = self.store.load_module_config(config_file)
+                validated = module.load_config(config)
+                old_cfg = module.get_config()
+                diff = module.diff_config(old_cfg, validated)
+                requires_restart = bool(diff.get("requires_restart", False))
+                reason = str(diff.get("reason", "n/a"))
+                changed_keys = list(diff.get("changed_keys", []))
+
+                was_running = bool(module.status()["running"])
+                if requires_restart and was_running:
+                    module.stop()
+                    self._emit_event("module.stopped", {"module_id": module_id})
+                    module.reload_config(validated)
+                    module.start()
+                    self._emit_event("module.started", {"module_id": module_id})
+                    log.info(
+                        "module %s config reloaded with restart (reason=%s changed=%s)",
+                        module_id,
+                        reason,
+                        changed_keys,
+                    )
+                    self._update_registry_from_module(
+                        module_id,
+                        module,
+                        enabled=True,
+                        running=True,
+                        last_stop_ts=now_ts(),
+                        last_start_ts=now_ts(),
+                    )
+                else:
+                    module.reload_config(validated)
+                    if requires_restart:
+                        log.info(
+                            "module %s config requires restart but module is stopped (reason=%s changed=%s)",
+                            module_id,
+                            reason,
+                            changed_keys,
+                        )
+                    else:
+                        log.info(
+                            "module %s config reloaded live (reason=%s changed=%s)",
+                            module_id,
+                            reason,
+                            changed_keys,
+                        )
+
+                self._emit_event(
+                    "module.config_reloaded",
+                    {
+                        "module_id": module_id,
+                        "requires_restart": requires_restart,
+                        "changed_keys": changed_keys,
+                        "reason": reason,
+                    },
+                )
+                self._apply_module_log_level(module_id, config)
+                self._save_state(module_id, module)
+                self._update_registry_from_module(module_id, module)
+                payload = module.status()
+                payload = self._with_source_details(module_id, payload)
+                payload["config_reload"] = {
+                    "requires_restart": requires_restart,
+                    "changed_keys": changed_keys,
+                    "reason": reason,
+                }
+                return payload
+            except Exception as exc:
+                self._record_error(module_id, exc)
+                raise
+
+    def hot_reload_module(self, module_id: str) -> dict[str, Any]:
+        with self._lock:
+            try:
+                previous = self._modules.get(module_id) or self.load_module(module_id)
+                was_running = bool(previous.status()["running"])
+                previous.stop()
+                if was_running:
+                    self._emit_event("module.stopped", {"module_id": module_id})
+                self._cleanup_module(previous)
+                self._save_state(module_id, previous)
+
+                module = self.load_module(module_id, hot_reload=True)
+                if was_running:
+                    module.start()
+                    self._emit_event("module.started", {"module_id": module_id})
+                self._save_state(module_id, module)
+                self._update_registry_from_module(
+                    module_id,
+                    module,
+                    enabled=module.is_enabled,
+                    running=bool(module.status()["running"]),
+                    last_start_ts=now_ts() if was_running else None,
+                )
+                self._emit_event("module.hot_reloaded", {"module_id": module_id})
+                payload = module.status()
+                return self._with_source_details(module_id, payload)
+            except Exception as exc:
+                self._record_error(module_id, exc)
+                raise
+
+    def upgrade_module(self, module_id: str) -> dict[str, Any]:
+        with self._lock:
+            try:
+                current = self._modules.get(module_id) or self.load_module(module_id)
+                was_running = bool(current.status()["running"])
+                old_state = self._load_and_migrate_state(module_id, current)
+
+                current.stop()
+                if was_running:
+                    self._emit_event("module.stopped", {"module_id": module_id})
+                self._save_state(module_id, current, old_state=old_state)
+
+                candidate = self.load_module(module_id, hot_reload=True)
+                from_version = str(old_state.get("installed_version") or "0.0.0")
+                to_version = str(candidate.version)
+                did_upgrade = False
+                try:
+                    if candidate.needs_upgrade(from_version, to_version):
+                        cfg = self.store.load_module_config(self._config_file_for(module_id))
+                        context = UpgradeContext(
+                            module_id=module_id,
+                            state_path=self.store.state_path(module_id),
+                            old_state=old_state,
+                            new_config=cfg,
+                            shared={"manager": self, "runtime": self.runtime},
+                        )
+                        candidate.upgrade(from_version, to_version, context)
+                        did_upgrade = True
+                except Exception as exc:
+                    raise ModuleUpgradeError(f"upgrade failed for {module_id}: {exc}") from exc
+
+                if was_running:
+                    candidate.start()
+                    self._emit_event("module.started", {"module_id": module_id})
+
+                self._save_state(module_id, candidate, old_state=old_state, upgraded=did_upgrade)
+                self._update_registry_from_module(
+                    module_id,
+                    candidate,
+                    enabled=candidate.is_enabled,
+                    running=bool(candidate.status()["running"]),
+                    last_start_ts=now_ts() if was_running else None,
+                )
+                if did_upgrade:
+                    self._emit_event(
+                        "module.upgraded",
+                        {"module_id": module_id, "from_version": from_version, "to_version": to_version},
+                    )
+                payload = candidate.status()
+                return self._with_source_details(module_id, payload)
+            except Exception as exc:
+                self._record_error(module_id, exc)
+                raise
+
+    def list_modules(
+        self,
+        include_diagnostics: bool = False,
+        include_registry: bool = False,
+        include_source: bool = False,
+    ) -> list[Any]:
+        with self._lock:
+            module_ids = self._known_module_ids()
+            if not include_diagnostics and not include_registry and not include_source:
+                return module_ids
+
+            out: list[dict[str, Any]] = []
+            for module_id in module_ids:
+                entry: dict[str, Any] = {"module_id": module_id}
+                if include_source:
+                    entry["source"] = self._module_source_info(module_id)
+                    entry["manifest"] = self._manifest_for(module_id).to_dict()
+                    deps = self._dependency_runtime_status.get(module_id)
+                    if deps is None:
+                        base = self._dependency_info(module_id)
+                        deps = {
+                            "modules": {
+                                "required": list(base["requires_modules"]),
+                                "optional": list(base["optional_modules"]),
+                                "required_missing": [],
+                                "optional_missing": [],
+                            },
+                            "services": {
+                                "required": list(base["requires_services"]),
+                                "optional": list(base["optional_services"]),
+                                "required_missing": [],
+                                "optional_missing": [],
+                            },
+                            "policy_applied": base["policy_applied"],
+                            "waited_s": 0.0,
+                        }
+                    entry["dependencies"] = deps
+                if include_registry:
+                    entry["registry"] = self.registry_store.get_module(module_id)
+                if include_diagnostics:
+                    try:
+                        module = self._modules.get(module_id) or self.load_module(module_id)
+                        entry["status"] = module.status()
+                        entry["diagnostics"] = module.diagnostics()
+                    except Exception as exc:
+                        entry["error"] = str(exc)
+                out.append(entry)
+            return out
+
+    def status(
+        self,
+        module_id: str | None = None,
+        *,
+        include_diagnostics: bool = True,
+        include_registry: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if module_id is not None:
+                module = self._modules.get(module_id) or self.load_module(module_id)
+                payload = module.status()
+                payload = self._with_source_details(module_id, payload)
+                self._update_registry_from_module(module_id, module)
+                if include_diagnostics:
+                    payload["diagnostics"] = module.diagnostics()
+                if include_registry:
+                    payload["registry"] = self.registry_store.get_module(module_id)
+                return payload
+
+            data: dict[str, Any] = {}
+            for current_id in self._known_module_ids():
+                try:
+                    module = self._modules.get(current_id) or self.load_module(current_id)
+                    payload = module.status()
+                    payload = self._with_source_details(current_id, payload)
+                    self._update_registry_from_module(current_id, module)
+                    if include_diagnostics:
+                        payload["diagnostics"] = module.diagnostics()
+                    if include_registry:
+                        payload["registry"] = self.registry_store.get_module(current_id)
+                    data[current_id] = payload
+                except Exception as exc:  # defensive isolation
+                    self._record_error(current_id, exc)
+                    source_info = self._module_source_info(current_id)
+                    data[current_id] = {
+                        "module_id": current_id,
+                        "enabled": False,
+                        "running": False,
+                        "version": "unknown",
+                        "version_date": "unknown",
+                        "last_error": str(exc),
+                        "uptime": 0.0,
+                        "state_schema_version": self._state_schema_versions.get(
+                            current_id, self.store.default_state_schema_version
+                        ),
+                        "source": source_info,
+                        "compatibility": dict(source_info.get("compatibility") or {"ok": False, "reason": str(exc)}),
+                    }
+            return data
+
+    def start_enabled(self, module_ids: list[str]) -> None:
+        with self._lock:
+            start_order = self._resolve_start_order(module_ids)
+            for module_id in start_order:
+                try:
+                    self._enable_module_internal(module_id, chain=[])
+                except Exception as exc:
+                    self._record_error(module_id, exc)
+                    log.exception("failed to enable module %s", module_id)
+
+    def restore_enabled_modules(self) -> list[str]:
+        with self._lock:
+            enabled_ids = self.registry_store.enabled_modules()
+        started: list[str] = []
+        for module_id in enabled_ids:
+            try:
+                self.enable_module(module_id)
+                started.append(module_id)
+            except Exception as exc:
+                self._record_error(module_id, exc)
+                log.exception("failed to restore module %s", module_id)
+        return started
+
+    def stop_all(self) -> None:
+        with self._lock:
+            for module_id, module in list(self._modules.items()):
+                try:
+                    module.stop()
+                    self._cleanup_module(module)
+                    self._update_registry_from_module(
+                        module_id,
+                        module,
+                        enabled=False,
+                        running=False,
+                        last_stop_ts=now_ts(),
+                    )
+                    self._emit_event("module.stopped", {"module_id": module_id})
+                    self._emit_event("module.disabled", {"module_id": module_id})
+                except Exception as exc:
+                    self._record_error(module_id, exc)
+                    log.exception("failed to stop module %s", module_id)
+                finally:
+                    self._save_state(module_id, module)
+            self.registry_store.flush()
+
+    def _save_state(
+        self,
+        module_id: str,
+        module: BaseModule,
+        old_state: dict[str, Any] | None = None,
+        upgraded: bool = False,
+    ) -> None:
+        previous = old_state or self.store.load_module_state(module_id)
+        exported_state = module.export_state() or {}
+        if not exported_state and isinstance(previous.get("module_state"), dict):
+            exported_state = dict(previous.get("module_state") or {})
+        payload = {
+            "state_schema_version": int(self._state_schema_versions.get(module_id, self.store.default_state_schema_version)),
+            "installed_version": str(module.version),
+            "installed_date": str(module.version_date),
+            "last_upgrade_ts": float(previous.get("last_upgrade_ts") or 0.0),
+            "module_state": exported_state,
+        }
+        if upgraded:
+            payload["last_upgrade_ts"] = now_ts()
+        self.store.save_module_state(module_id, payload)
+
+    def _apply_module_log_level(self, module_id: str, config: dict[str, Any]) -> None:
+        default_level = logging.getLogger("oa").getEffectiveLevel() or logging.INFO
+        level = parse_log_level(config.get("log_level"), default_level)
+        logger = logging.getLogger(f"oa.module.{module_id}")
+        logger.setLevel(level)
+
+    def _cleanup_module(self, module: BaseModule) -> None:
+        try:
+            module.on_unload()
+        except Exception:
+            log.exception("module on_unload failed: %s", module.module_id)
+
+    def _update_registry_from_module(
+        self,
+        module_id: str,
+        module: BaseModule,
+        *,
+        enabled: bool | None = None,
+        running: bool | None = None,
+        last_start_ts: float | None = None,
+        last_stop_ts: float | None = None,
+    ) -> None:
+        status = module.status()
+        updates: dict[str, Any] = {
+            "enabled": bool(status["enabled"]) if enabled is None else bool(enabled),
+            "running": bool(status["running"]) if running is None else bool(running),
+            "installed_version": str(module.version),
+            "installed_date": str(module.version_date),
+            "last_error": status.get("last_error") or None,
+        }
+        if last_start_ts is not None:
+            updates["last_start_ts"] = float(last_start_ts)
+        if last_stop_ts is not None:
+            updates["last_stop_ts"] = float(last_stop_ts)
+        if updates.get("last_error"):
+            updates["last_error_ts"] = now_ts()
+        self.registry_store.update_module(module_id, **updates)
+
+    def _record_error(self, module_id: str, exc: Exception) -> None:
+        self.registry_store.update_module(
+            module_id,
+            last_error=str(exc),
+            last_error_ts=now_ts(),
+        )
+        self._emit_event("module.error", {"module_id": module_id, "error": str(exc)})
+
+    def _emit_event(self, event_type: str, data: dict[str, Any]) -> None:
+        try:
+            self.runtime.event_bus.publish(event_type, data, source="manager")
+        except Exception:
+            log.exception("failed to publish event %s", event_type)
+
+    def _refresh_plugins(self) -> None:
+        self._plugins = discover_plugins(group=self._plugin_group)
+
+    def _resolve_source(self, module_id: str, *, refresh_plugins: bool = False) -> tuple[str, PluginSpec | None]:
+        configured = str(self._module_sources.get(module_id, "auto") or "auto").strip().lower()
+        if configured not in {"auto", "local", "plugin"}:
+            raise ModuleLoadError(f"invalid source for {module_id}: {configured}")
+
+        local_exists = self._local_modules_enabled and self._local_module_exists(module_id)
+        if refresh_plugins or configured in {"auto", "plugin"}:
+            self._refresh_plugins()
+        plugin_spec = self._plugins.get(module_id)
+
+        if configured == "local":
+            if not self._local_modules_enabled:
+                raise ModuleLoadError("local module source is disabled")
+            if not local_exists:
+                raise ModuleLoadError(f"local module not found: {self._local_modules_package}.{module_id}")
+            return "local", None
+        if configured == "plugin":
+            if plugin_spec is None:
+                raise ModuleLoadError(f"plugin entry point not found for module_id={module_id}")
+            return "plugin", plugin_spec
+
+        if local_exists:
+            return "local", plugin_spec
+        if plugin_spec is not None:
+            return "plugin", plugin_spec
+        raise ModuleLoadError(f"no module source found for {module_id} (local and plugin missing)")
+
+    def _local_module_exists(self, module_id: str) -> bool:
+        try:
+            return importlib.util.find_spec(f"{self._local_modules_package}.{module_id}") is not None
+        except Exception:
+            return False
+
+    def _load_local_module(self, module_id: str, config: dict[str, Any], *, hot_reload: bool) -> BaseModule:
+        if hot_reload:
+            importlib.invalidate_caches()
+        module_obj = importlib.import_module(f"{self._local_modules_package}.{module_id}")
+        if hot_reload:
+            module_obj = importlib.reload(module_obj)
+        module_cls = self._resolve_local_module_class(module_id, module_obj)
+        instance = self._instantiate_target(module_cls, module_id=module_id, config=config)
+        if inspect.isclass(instance) and issubclass(instance, BaseModule):
+            instance = self._instantiate_target(instance, module_id=module_id, config=config)
+        if not isinstance(instance, BaseModule):
+            raise ModuleLoadError(f"local module {module_id} did not create BaseModule instance")
+        return instance
+
+    def _resolve_local_module_class(self, module_id: str, module_obj: Any) -> type[Any]:
+        class_name: str | None = None
+        try:
+            class_name = self.registry.get(module_id).class_name
+        except Exception:
+            class_name = None
+
+        if class_name and hasattr(module_obj, class_name):
+            return getattr(module_obj, class_name)
+
+        candidates: list[type[Any]] = []
+        for _, cls in inspect.getmembers(module_obj, inspect.isclass):
+            if cls is BaseModule:
+                continue
+            if not issubclass(cls, BaseModule):
+                continue
+            if cls.__module__ != module_obj.__name__:
+                continue
+            candidates.append(cls)
+
+        if not candidates:
+            raise ModuleLoadError(f"no BaseModule subclass found in {self._local_modules_package}.{module_id}")
+        if len(candidates) == 1:
+            return candidates[0]
+
+        id_matches = [cls for cls in candidates if str(getattr(cls, "module_id", "")) == module_id]
+        if len(id_matches) == 1:
+            return id_matches[0]
+        raise ModuleLoadError(
+            f"multiple BaseModule subclasses in {self._local_modules_package}.{module_id}; "
+            f"set registry class_name or keep one class"
+        )
+
+    def _load_plugin_module(self, module_id: str, config: dict[str, Any], *, plugin_spec: PluginSpec | None) -> BaseModule:
+        if plugin_spec is None:
+            raise ModuleLoadError(f"plugin entry point not found for module_id={module_id}")
+        if not plugin_spec.compatibility.ok:
+            metadata = plugin_spec.plugin_metadata or {}
+            reason = plugin_spec.compatibility.reason or "incompatible plugin"
+            self._emit_event(
+                "plugin.incompatible",
+                {
+                    "module_id": module_id,
+                    "reason": reason,
+                    "plugin_version": metadata.get("plugin_version"),
+                    "requires_oa": metadata.get("requires_oa"),
+                    "requires_module_api": metadata.get("requires_module_api"),
+                },
+            )
+            raise PluginCompatibilityError(
+                f"plugin '{module_id}' incompatible: {reason}; "
+                f"oa={OA_VERSION}, module_api={MODULE_API_VERSION}"
+            )
+        target = plugin_spec.load()
+        instance = self._instantiate_target(target, module_id=module_id, config=config)
+        if inspect.isclass(instance) and issubclass(instance, BaseModule):
+            instance = self._instantiate_target(instance, module_id=module_id, config=config)
+        if not isinstance(instance, BaseModule):
+            raise ModuleLoadError(f"plugin {module_id} did not create BaseModule instance")
+        return instance
+
+    def _instantiate_target(self, target: Any, *, module_id: str, config: dict[str, Any]) -> Any:
+        if not callable(target):
+            return target
+
+        attempts = [
+            {"module_id": module_id, "runtime": self.runtime, "config": config},
+            {"runtime": self.runtime, "config": config},
+            {"module_id": module_id, "runtime": self.runtime},
+            {"runtime": self.runtime},
+            {"config": config},
+            {},
+        ]
+        first_error: Exception | None = None
+        for kwargs in attempts:
+            try:
+                return self._call_with_supported_kwargs(target, kwargs)
+            except TypeError as exc:
+                if first_error is None:
+                    first_error = exc
+                continue
+        if first_error is not None:
+            raise first_error
+        return target()
+
+    def _call_with_supported_kwargs(self, target: Any, values: dict[str, Any]) -> Any:
+        signature = inspect.signature(target)
+        kwargs: dict[str, Any] = {}
+        params = signature.parameters
+
+        has_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+        if has_var_kw:
+            kwargs = dict(values)
+        else:
+            kwargs = {
+                name: value
+                for name, value in values.items()
+                if name in params and params[name].kind != inspect.Parameter.POSITIONAL_ONLY
+            }
+
+        for param in params.values():
+            if param.kind in (inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL):
+                continue
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY and param.default is inspect.Parameter.empty:
+                raise TypeError(f"unsupported positional-only parameter: {param.name}")
+            if param.default is inspect.Parameter.empty and param.name not in kwargs:
+                raise TypeError(f"missing required argument: {param.name}")
+
+        return target(**kwargs)
+
+    def _ensure_module_identity(self, module: BaseModule, requested_id: str) -> None:
+        current_id = str(getattr(module, "module_id", "") or "").strip()
+        if current_id in {"", "base"}:
+            module.module_id = requested_id
+            return
+        if current_id != requested_id:
+            raise ModuleLoadError(
+                f"module_id mismatch: requested={requested_id} plugin/local returned={current_id}"
+            )
+
+    def _config_file_for(self, module_id: str) -> str:
+        try:
+            return self.registry.get(module_id).config_file
+        except Exception:
+            return f"{module_id}.json"
+
+    def _known_module_ids(self) -> list[str]:
+        self._refresh_plugins()
+        module_ids = set(self.registry.list_ids())
+        module_ids.update(self._modules.keys())
+        module_ids.update(self._module_sources.keys())
+        module_ids.update(self._module_dependencies.keys())
+        for dep_cfg in self._module_dependencies.values():
+            module_ids.update(dep_cfg.get("requires_modules", []))
+            module_ids.update(dep_cfg.get("optional_modules", []))
+        module_ids.update(self._plugins.keys())
+        snapshot = self.registry_store.snapshot()
+        module_ids.update((snapshot.get("modules") or {}).keys())
+        return sorted(module_ids)
+
+    def _source_info(self, module_id: str, source: str, plugin_spec: PluginSpec | None) -> dict[str, Any]:
+        info: dict[str, Any] = {"type": source}
+        if source == "plugin" and plugin_spec is not None:
+            metadata = plugin_spec.plugin_metadata or {}
+            info["entry_point"] = plugin_spec.import_path
+            info["distribution"] = plugin_spec.distribution_name
+            info["distribution_version"] = plugin_spec.distribution_version
+            info["plugin_id"] = metadata.get("plugin_id", module_id)
+            info["plugin_version"] = metadata.get("plugin_version")
+            info["requires_oa"] = metadata.get("requires_oa")
+            info["requires_module_api"] = metadata.get("requires_module_api")
+            info["capabilities"] = list(metadata.get("capabilities", []))
+            info["group"] = plugin_spec.group
+            info["deprecations"] = list(plugin_spec.deprecations)
+            info["compatibility"] = {
+                "ok": bool(plugin_spec.compatibility.ok),
+                "reason": plugin_spec.compatibility.reason,
+            }
+        return info
+
+    def _module_source_info(self, module_id: str) -> dict[str, Any]:
+        meta = self._module_meta.get(module_id)
+        if meta is not None:
+            return dict(meta)
+        try:
+            source, plugin_spec = self._resolve_source(module_id, refresh_plugins=False)
+            info = self._source_info(module_id, source, plugin_spec)
+        except Exception as exc:
+            info = {
+                "type": "unresolved",
+                "compatibility": {"ok": False, "reason": str(exc)},
+            }
+        self._module_meta[module_id] = info
+        return dict(info)
+
+    def _with_source_details(self, module_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        source = self._module_source_info(module_id)
+        payload["source"] = source
+        payload["state_schema_version"] = int(
+            self._state_schema_versions.get(module_id, self.store.default_state_schema_version)
+        )
+        manifest = self._manifest_for(module_id)
+        payload["manifest"] = manifest.to_dict()
+        deps = self._dependency_runtime_status.get(module_id)
+        if deps is None:
+            base = self._dependency_info(module_id)
+            deps = {
+                "modules": {
+                    "required": list(base["requires_modules"]),
+                    "optional": list(base["optional_modules"]),
+                    "required_missing": [],
+                    "optional_missing": [],
+                },
+                "services": {
+                    "required": list(base["requires_services"]),
+                    "optional": list(base["optional_services"]),
+                    "required_missing": [],
+                    "optional_missing": [],
+                },
+                "policy_applied": base["policy_applied"],
+                "waited_s": 0.0,
+            }
+        payload["dependencies"] = deps
+        if source.get("type") == "plugin":
+            payload["plugin_version"] = source.get("plugin_version")
+            payload["requires_oa"] = source.get("requires_oa")
+            payload["requires_module_api"] = source.get("requires_module_api")
+            payload["compatibility"] = dict(source.get("compatibility") or {"ok": True, "reason": ""})
+        return payload
+
+    def _load_and_migrate_state(self, module_id: str, module: BaseModule) -> dict[str, Any]:
+        raw = self.store.read_raw_module_state(module_id)
+        state = dict(raw)
+        from_version = int(state.get("state_schema_version", 0))
+        to_version = int(self.store.default_state_schema_version)
+        migrated = False
+
+        if from_version != to_version:
+            try:
+                migrated_state = module.migrate_state_schema(from_version, to_version, dict(state))
+            except (NotImplementedError, ValueError):
+                if from_version == 0 and "state_schema_version" not in raw:
+                    state["state_schema_version"] = to_version
+                    migrated = True
+                else:
+                    raise
+            else:
+                if not isinstance(migrated_state, dict):
+                    raise ModuleLoadError(
+                        f"state schema migration for {module_id} returned non-dict payload"
+                    )
+                state = dict(migrated_state)
+                state["state_schema_version"] = to_version
+                migrated = True
+
+        state.setdefault("state_schema_version", to_version)
+        state.setdefault("installed_version", "0.0.0")
+        state.setdefault("installed_date", "1970-01-01")
+        state.setdefault("last_upgrade_ts", 0.0)
+        state.setdefault("module_state", {})
+        if not isinstance(state.get("module_state"), dict):
+            state["module_state"] = {}
+
+        if migrated:
+            self.store.save_module_state(module_id, state)
+        self._state_schema_versions[module_id] = int(state.get("state_schema_version", to_version))
+        return state
+
+    def _normalize_dependencies(self, raw: dict[str, Any]) -> dict[str, dict[str, list[str]]]:
+        out: dict[str, dict[str, list[str]]] = {}
+        for module_id, value in raw.items():
+            key = str(module_id).strip()
+            if key == "":
+                continue
+            requires: list[str] = []
+            optional: list[str] = []
+            if isinstance(value, dict):
+                requires = self._normalize_module_id_list(value.get("requires"))
+                optional = self._normalize_module_id_list(value.get("optional"))
+            elif isinstance(value, list):
+                requires = self._normalize_module_id_list(value)
+            else:
+                log.warning("invalid dependency config for %s: %r", key, value)
+                continue
+            requires = [item for item in requires if item != key]
+            optional = [item for item in optional if item != key and item not in requires]
+            out[key] = {"requires_modules": requires, "optional_modules": optional}
+        return out
+
+    def _normalize_module_id_list(self, value: Any) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            module_id = item.strip()
+            if module_id == "" or module_id in seen:
+                continue
+            seen.add(module_id)
+            out.append(module_id)
+        return out
+
+    def _dependency_info(
+        self,
+        module_id: str,
+        *,
+        module: BaseModule | None = None,
+    ) -> dict[str, Any]:
+        manifest = self._manifest_for(module_id, module=module)
+        cfg = self._module_dependencies.get(module_id) or {"requires_modules": [], "optional_modules": []}
+        requires_modules = sorted(
+            set(list(manifest.requires_modules) + list(cfg.get("requires_modules", [])))
+            - {module_id}
+        )
+        optional_modules = sorted(
+            set(list(manifest.optional_modules) + list(cfg.get("optional_modules", [])))
+            - set(requires_modules)
+            - {module_id}
+        )
+        return {
+            "requires_modules": requires_modules,
+            "optional_modules": optional_modules,
+            "requires_services": sorted(set(list(manifest.requires_services))),
+            "optional_services": sorted(set(list(manifest.optional_services))),
+            "policy_applied": manifest.dependency_policy,
+            "dependency_wait_timeout_s": float(manifest.dependency_wait_timeout_s),
+        }
+
+    def _is_known_module(self, module_id: str) -> bool:
+        if module_id in self._modules:
+            return True
+        if module_id in self.registry.list_ids():
+            return True
+        if module_id in self._module_sources:
+            return True
+        if module_id in self._plugins:
+            return True
+        if self._local_module_exists(module_id):
+            return True
+        self._refresh_plugins()
+        return module_id in self._plugins
+
+    def _resolve_start_order(self, module_ids: list[str]) -> list[str]:
+        requested = [module_id for module_id in module_ids if isinstance(module_id, str) and module_id.strip() != ""]
+        order: list[str] = []
+        visited: dict[str, str] = {}
+
+        def visit(module_id: str, stack: list[str]) -> None:
+            state = visited.get(module_id)
+            if state == "done":
+                return
+            if state == "visiting":
+                cycle = " -> ".join(stack + [module_id])
+                raise ModuleLoadError(f"dependency cycle detected: {cycle}")
+            visited[module_id] = "visiting"
+            deps = self._dependency_info(module_id)
+            for required_id in deps["requires_modules"]:
+                if not self._is_known_module(required_id):
+                    raise ModuleLoadError(
+                        f"module {module_id} requires {required_id}, but dependency is unknown"
+                    )
+                visit(required_id, stack + [module_id])
+            visited[module_id] = "done"
+            if module_id not in order:
+                order.append(module_id)
+
+        for module_id in requested:
+            visit(module_id, [])
+        return order
+
+    def _manifest_for(self, module_id: str, *, module: BaseModule | None = None) -> ModuleManifest:
+        if module_id in self._module_manifests and module is None:
+            return self._module_manifests[module_id]
+        if module is not None:
+            merged = self._merged_manifest(module_id, module)
+            self._module_manifests[module_id] = merged
+            return merged
+        return ModuleManifest(
+            module_id=module_id,
+            version="unknown",
+            version_date="unknown",
+        )
+
+    def _merged_manifest(self, module_id: str, module: BaseModule) -> ModuleManifest:
+        manifest = module.get_manifest()
+        cfg = self._module_dependencies.get(module_id) or {"requires_modules": [], "optional_modules": []}
+        merged = ModuleManifest(
+            module_id=manifest.module_id,
+            version=manifest.version,
+            version_date=manifest.version_date,
+            source_capabilities=list(manifest.source_capabilities),
+            requires_services=list(manifest.requires_services),
+            optional_services=list(manifest.optional_services),
+            requires_modules=sorted(
+                set(list(manifest.requires_modules) + list(cfg.get("requires_modules", []))) - {module_id}
+            ),
+            optional_modules=sorted(
+                set(list(manifest.optional_modules) + list(cfg.get("optional_modules", [])))
+                - set(list(manifest.requires_modules) + list(cfg.get("requires_modules", [])))
+                - {module_id}
+            ),
+            dependency_policy=manifest.dependency_policy,
+            dependency_wait_timeout_s=manifest.dependency_wait_timeout_s,
+            deprecated=manifest.deprecated,
+            deprecation_note=manifest.deprecation_note,
+        )
+        merged.validate()
+        return merged
+
+    def _available_services(self) -> set[str]:
+        try:
+            return {str(item["name"]) for item in self.runtime.services.list()}
+        except Exception:
+            return set()
+
+    def _require_git_store(self) -> GitStore:
+        if self._git_store is None:
+            raise RuntimeError("store is not configured: set store.repo_url in oa.json")
+        return self._git_store
+
+    def _is_installed(self, module_id: str) -> bool:
+        entry = self.registry_store.get_module(module_id) or {}
+        return bool(entry.get("installed", False))
+
+    def store_list(self, *, refresh: bool = False) -> dict[str, Any]:
+        store = self._require_git_store()
+        return store.list_modules(refresh=refresh)
+
+    def installed_list(self) -> dict[str, Any]:
+        modules = []
+        snapshot = self.registry_store.snapshot()
+        for module_id, payload in sorted((snapshot.get("modules") or {}).items(), key=lambda item: item[0]):
+            if not bool((payload or {}).get("installed", False)):
+                continue
+            installed_version = str((payload or {}).get("installed_version") or "0.0.0")
+            if installed_version in {"", "0.0.0"}:
+                continue
+            modules.append(
+                {
+                    "id": module_id,
+                    "installed_version": installed_version,
+                    "enabled": bool(payload.get("enabled", False)),
+                    "installed_at": payload.get("installed_at"),
+                    "source_ref": payload.get("source_ref"),
+                    "source_commit": payload.get("source_commit"),
+                    "last_upgrade_at": payload.get("last_upgrade_at"),
+                    "running": bool(payload.get("running", False)),
+                    "installed": bool(payload.get("installed", False)),
+                }
+            )
+        return {"modules": modules, "count": len(modules)}
+
+    def core_list(self) -> dict[str, Any]:
+        services_ok = True
+        try:
+            self.runtime.services.list()
+        except Exception:
+            services_ok = False
+        return {
+            "core": [
+                {"id": "core.control_socket", "status": "ok"},
+                {"id": "core.registry_store", "status": "ok" if self.registry_store.enabled else "disabled"},
+                {"id": "core.logbook", "status": "ok" if self.runtime.logbook_enabled else "disabled"},
+                {"id": "core.diagnostics", "status": "ok"},
+                {"id": "core.config_loader", "status": "ok"},
+                {"id": "core.services", "status": "ok" if services_ok else "error"},
+                {"id": "core.store_client", "status": "ok" if self._git_store is not None else "disabled"},
+            ],
+            "count": 7,
+        }
+
+    def feature_status_summary(self) -> dict[str, Any]:
+        installed = self.installed_list()
+        modules = list(installed.get("modules", []))
+        installed_count = len(modules)
+        enabled_count = len([item for item in modules if bool(item.get("enabled", False))])
+        running_count = len([item for item in modules if bool(item.get("running", False))])
+        return {
+            "core": self.core_list(),
+            "features": {
+                "installed": installed_count,
+                "enabled": enabled_count,
+                "running": running_count,
+            },
+            "feature_modules": modules,
+            "message": f"feature modules: {installed_count} installed, {enabled_count} enabled, {running_count} running",
+        }
+
+    def install_module_from_store(
+        self,
+        module_id: str,
+        *,
+        ref: str | None = None,
+        enable: bool = True,
+    ) -> dict[str, Any]:
+        store = self._require_git_store()
+        module = store.install_module(module_id, ref=ref)
+        previous = self.registry_store.get_module(module_id) or {}
+        now = now_iso()
+        updates: dict[str, Any] = {
+            "installed_version": module["version"],
+            "installed": True,
+            "installed_date": now.split("T", 1)[0],
+            "installed_at": now,
+            "source_ref": module["source_ref"],
+            "source_commit": module["source_commit"],
+            "package_name": module["package_name"],
+            "enabled": bool(enable),
+            "running": False,
+            "last_error": None,
+        }
+        if self._is_installed(module_id) and str(previous.get("installed_version") or "") != str(module["version"]):
+            updates["last_upgrade_at"] = now
+        self.registry_store.update_module(module_id, **updates)
+        self._module_sources[module_id] = "plugin"
+        if bool(enable):
+            status = self.runtime.services.call("module.enable", module_id=module_id)
+        else:
+            status = {
+                "module_id": module_id,
+                "enabled": False,
+                "running": False,
+                "version": module["version"],
+            }
+        return {
+            "action": "store_install",
+            "module_id": module_id,
+            "version": module["version"],
+            "enabled": bool(enable),
+            "source_ref": module["source_ref"],
+            "source_commit": module["source_commit"],
+            "restart_requested": bool(self._allow_systemd_restart),
+            "status": status,
+        }
+
+    def remove_module_from_store(self, module_id: str) -> dict[str, Any]:
+        store = self._require_git_store()
+        entry = self.registry_store.get_module(module_id) or {}
+        if not self._is_installed(module_id):
+            raise RuntimeError(f"module is not installed: {module_id}")
+        try:
+            self.runtime.services.call("module.disable", module_id=module_id)
+        except Exception:
+            pass
+        package_names = []
+        package_hint = str(entry.get("package_name") or "").strip()
+        if package_hint:
+            package_names.append(package_hint)
+        package_names.append(module_id)
+        deduped = []
+        seen: set[str] = set()
+        for value in package_names:
+            item = str(value).strip()
+            if not item or item in seen:
+                continue
+            seen.add(item)
+            deduped.append(item)
+        for package_name in deduped:
+            try:
+                store.remove_module(package_name)
+                break
+            except Exception:
+                continue
+        self.registry_store.update_module(
+            module_id,
+            enabled=False,
+            running=False,
+            installed_version="0.0.0",
+            installed=False,
+            installed_at=None,
+            source_ref=None,
+            source_commit=None,
+            package_name=None,
+            last_upgrade_at=now_iso(),
+        )
+        with self._lock:
+            self._modules.pop(module_id, None)
+        return {"action": "store_remove", "module_id": module_id, "removed": True}
+
+    def enable_installed_module(self, module_id: str) -> dict[str, Any]:
+        if not self._is_installed(module_id):
+            raise RuntimeError(f"module is not installed: {module_id}")
+        self._module_sources[module_id] = "plugin"
+        payload = self.runtime.services.call("module.enable", module_id=module_id)
+        self.registry_store.update_module(module_id, enabled=True)
+        return payload
+
+    def disable_installed_module(self, module_id: str) -> dict[str, Any]:
+        if not self._is_installed(module_id):
+            raise RuntimeError(f"module is not installed: {module_id}")
+        payload = self.runtime.services.call("module.disable", module_id=module_id)
+        self.registry_store.update_module(module_id, enabled=False)
+        return payload
+
+    def _upgrade_one_module_from_store(self, module_id: str, *, ref: str | None = None) -> dict[str, Any]:
+        if not self._is_installed(module_id):
+            raise RuntimeError(f"module is not installed: {module_id}")
+        entry = self.registry_store.get_module(module_id) or {}
+        current_version = str(entry.get("installed_version") or "0.0.0")
+        enabled = bool(entry.get("enabled", False))
+        store = self._require_git_store()
+        if ref is None:
+            upgrade_result = store.upgrade_module(module_id, current_version)
+            if not bool(upgrade_result.get("updated", False)):
+                return upgrade_result
+            install_result = dict(upgrade_result.get("install") or {})
+        else:
+            metadata = store.module_metadata_at_ref(module_id, ref)
+            if not is_newer_version(current_version, metadata.version):
+                return {
+                    "module_id": module_id,
+                    "updated": False,
+                    "installed_version": current_version,
+                    "store_version": metadata.version,
+                    "source_ref": ref,
+                }
+            install_result = store.install_module(module_id, ref=ref)
+        now = now_iso()
+        self.registry_store.update_module(
+            module_id,
+            installed_version=install_result["version"],
+            installed=True,
+            installed_at=now,
+            source_ref=install_result.get("source_ref"),
+            source_commit=install_result.get("source_commit"),
+            package_name=install_result.get("package_name"),
+            last_upgrade_at=now,
+            enabled=enabled,
+        )
+        self._module_sources[module_id] = "plugin"
+        if enabled:
+            if self.get_loaded_module(module_id) is not None:
+                status = self.runtime.services.call("module.hot_reload", module_id=module_id)
+            else:
+                status = self.runtime.services.call("module.enable", module_id=module_id)
+        else:
+            status = {
+                "module_id": module_id,
+                "enabled": False,
+                "running": False,
+                "version": install_result["version"],
+            }
+        return {
+            "module_id": module_id,
+            "updated": True,
+            "from_version": current_version,
+            "to_version": install_result["version"],
+            "source_ref": install_result.get("source_ref"),
+            "restart_requested": bool(self._allow_systemd_restart),
+            "status": status,
+        }
+
+    def upgrade_modules_from_store(self, module_id: str | None = None, *, ref: str | None = None) -> dict[str, Any]:
+        if module_id is not None:
+            return self._upgrade_one_module_from_store(module_id, ref=ref)
+        installed = self.installed_list().get("modules", [])
+        results: list[dict[str, Any]] = []
+        for item in installed:
+            current_id = str(item.get("id"))
+            try:
+                results.append(self._upgrade_one_module_from_store(current_id, ref=None))
+            except Exception as exc:
+                results.append({"module_id": current_id, "updated": False, "error": str(exc)})
+        return {"modules": results, "count": len(results)}
+
+
+class CommunicationManager(ModuleManager):
+    """Control facade for modules and communication services."""
+
+    def execute(self, action: str, module_id: str | None = None, **options: Any) -> dict[str, Any]:
+        if action in {"store", "store_list"}:
+            return self.store_list(refresh=bool(options.get("refresh", False)))
+        if action == "store_refresh":
+            return self.store_list(refresh=True)
+        if action in {"installed", "installed_list"}:
+            return self.installed_list()
+        if action in {"store_install", "module_install", "install"}:
+            if module_id is None:
+                raise ValueError("module_id is required for install")
+            return self.install_module_from_store(
+                module_id,
+                ref=options.get("ref"),
+                enable=bool(options.get("enable", True)),
+            )
+        if action in {"store_remove", "module_remove", "remove"}:
+            if module_id is None:
+                raise ValueError("module_id is required for remove")
+            return self.remove_module_from_store(module_id)
+        if action == "module_enable":
+            if module_id is None:
+                raise ValueError("module_id is required for module_enable")
+            return self.enable_installed_module(module_id)
+        if action == "module_disable":
+            if module_id is None:
+                raise ValueError("module_id is required for module_disable")
+            return self.disable_installed_module(module_id)
+        if action in {"store_upgrade", "module_upgrade"}:
+            return self.upgrade_modules_from_store(module_id=module_id, ref=options.get("ref"))
+        if action == "list":
+            if bool(options.get("include_core", False)):
+                return self.core_list()
+            return self.installed_list()
+        if action == "status":
+            if module_id is None:
+                return self.feature_status_summary()
+            return self.runtime.services.call(
+                "module.status",
+                module_id=module_id,
+                include_diagnostics=bool(options.get("include_diagnostics", True)),
+                include_registry=bool(options.get("include_registry", False)),
+            )
+        if action == "diagnostics":
+            if module_id is not None:
+                payload = self.runtime.services.call(
+                    "module.status",
+                    module_id=module_id,
+                    include_diagnostics=True,
+                    include_registry=False,
+                )
+                return {"modules": {module_id: payload}, "runtime": self.runtime.metrics()}
+            payload = self.runtime.services.call(
+                "module.status",
+                module_id=None,
+                include_diagnostics=True,
+                include_registry=False,
+            )
+            return {"modules": payload, "runtime": self.runtime.metrics()}
+        if action == "logbook":
+            since_minutes = options.get("since_minutes")
+            since_ts = options.get("since_ts")
+            if since_minutes is not None and since_ts is None:
+                since_ts = now_ts() - (float(since_minutes) * 60.0)
+            module_filter = options.get("module_id")
+            if module_filter is None and module_id is not None:
+                module_filter = module_id
+            entries = self.runtime.services.call(
+                "logbook.tail",
+                tail=int(options.get("tail", 100)),
+                module_id=module_filter,
+                event=options.get("event"),
+                since_ts=since_ts,
+            )
+            return {"entries": entries}
+        if module_id is None:
+            raise ValueError("module_id is required for this action")
+        if action == "enable":
+            return self.runtime.services.call("module.enable", module_id=module_id)
+        if action == "disable":
+            return self.runtime.services.call("module.disable", module_id=module_id)
+        if action == "reload-config":
+            return self.runtime.services.call("module.reload_config", module_id=module_id)
+        if action == "upgrade":
+            return self.runtime.services.call("module.upgrade", module_id=module_id)
+        if action == "hot-reload":
+            return self.runtime.services.call("module.hot_reload", module_id=module_id)
+        if action == "load":
+            return self.load_module(module_id).status()
+        raise ValueError(f"unsupported action: {action}")
+
+===== FILE: order_assistant/oa_core/config_validator.py =====
+"""Config validation for global and module configs."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import json
+import logging
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .module_base import BaseModule
+from .plugin_discovery import PluginSpec, discover_plugins
+from .registry import ModuleRegistry, build_default_registry
+
+LOG = logging.getLogger("oa.config")
+_VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
+@dataclass
+class ValidationResult:
+    ok: bool = True
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    normalized: dict[str, Any] | None = None
+
+
+@dataclass
+class ValidationReport:
+    ok: bool = True
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    main: ValidationResult = field(default_factory=ValidationResult)
+    modules: dict[str, ValidationResult] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "errors": list(self.errors),
+            "warnings": list(self.warnings),
+            "main": {
+                "ok": self.main.ok,
+                "errors": list(self.main.errors),
+                "warnings": list(self.main.warnings),
+                "normalized": self.main.normalized,
+            },
+            "modules": {
+                module_id: {
+                    "ok": result.ok,
+                    "errors": list(result.errors),
+                    "warnings": list(result.warnings),
+                    "normalized": result.normalized,
+                }
+                for module_id, result in self.modules.items()
+            },
+        }
+
+
+def _load_json_file(path: Path) -> tuple[dict[str, Any] | None, list[str]]:
+    errors: list[str] = []
+    if not path.exists():
+        return None, [f"missing file: {path}"]
+    try:
+        with path.open("r", encoding="utf-8") as file_obj:
+            payload = json.load(file_obj)
+    except json.JSONDecodeError as exc:
+        return None, [f"invalid JSON syntax in {path}: {exc}"]
+    except OSError as exc:
+        return None, [f"cannot read {path}: {exc}"]
+
+    if not isinstance(payload, dict):
+        return None, [f"config must be a JSON object in {path}"]
+    return payload, errors
+
+
+def load_main_config(config_dir: Path) -> tuple[dict[str, Any] | None, Path, list[str]]:
+    primary = config_dir / "oa.json"
+    payload, errors = _load_json_file(primary)
+    if payload is not None:
+        return payload, primary, []
+    return None, primary, errors
+
+
+def validate_main_config(path: Path, *, strict: bool = False) -> ValidationResult:
+    result = ValidationResult(ok=True)
+    payload, errors = _load_json_file(path)
+    if payload is None:
+        result.ok = False
+        result.errors.extend(errors)
+        return result
+
+    warnings: list[str] = []
+    allowed_keys = {
+        "enabled_modules",
+        "logging",
+        "registry",
+        "event_bus",
+        "services",
+        "diagnostics",
+        "control_socket",
+        "startup",
+        "logbook",
+        "modules",
+        "store",
+    }
+    unknown_keys = sorted([key for key in payload.keys() if key not in allowed_keys])
+    if unknown_keys:
+        warnings.append(f"unknown keys in {path.name}: {unknown_keys}")
+    for legacy_key, new_key in [
+        ("socket_path", "control_socket.path"),
+        ("socket_mode", "control_socket.mode"),
+        ("socket_group", "control_socket.group"),
+    ]:
+        if legacy_key in payload:
+            warnings.append(f"deprecated key {legacy_key} detected, use {new_key}")
+
+    enabled_modules = payload.get("enabled_modules", [])
+    if not isinstance(enabled_modules, list) or not all(isinstance(item, str) for item in enabled_modules):
+        result.errors.append("enabled_modules must be list[str]")
+
+    optional_dict_keys = [
+        "logging",
+        "registry",
+        "event_bus",
+        "services",
+        "diagnostics",
+        "control_socket",
+        "startup",
+        "logbook",
+        "modules",
+        "store",
+    ]
+    for key in optional_dict_keys:
+        value = payload.get(key)
+        if value is not None and not isinstance(value, dict):
+            result.errors.append(f"{key} must be object")
+
+    del strict
+    modules_cfg = payload.get("modules")
+    if isinstance(modules_cfg, dict):
+        sources = modules_cfg.get("sources", {})
+        if sources is not None and not isinstance(sources, dict):
+            result.errors.append("modules.sources must be object if set")
+        elif isinstance(sources, dict):
+            for module_id, source in sources.items():
+                if not isinstance(module_id, str):
+                    result.errors.append("modules.sources keys must be strings")
+                    continue
+                if str(source).strip().lower() not in {"auto", "local", "plugin"}:
+                    result.errors.append(
+                        f"invalid modules.sources value for {module_id}: {source} (expected auto|local|plugin)"
+                    )
+        dependencies = modules_cfg.get("dependencies")
+        if dependencies is not None and not isinstance(dependencies, dict):
+            result.errors.append("modules.dependencies must be object if set")
+        elif isinstance(dependencies, dict):
+            for module_id, dep_cfg in dependencies.items():
+                if not isinstance(module_id, str) or module_id.strip() == "":
+                    result.errors.append("modules.dependencies keys must be non-empty strings")
+                    continue
+                if isinstance(dep_cfg, list):
+                    if not all(isinstance(item, str) for item in dep_cfg):
+                        result.errors.append(f"modules.dependencies[{module_id}] list entries must be strings")
+                elif isinstance(dep_cfg, dict):
+                    for key in ("requires", "optional"):
+                        values = dep_cfg.get(key, [])
+                        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+                            result.errors.append(
+                                f"modules.dependencies[{module_id}].{key} must be list[str]"
+                            )
+                else:
+                    result.errors.append(
+                        f"modules.dependencies[{module_id}] must be list[str] or object with requires/optional"
+                    )
+        local_enabled = modules_cfg.get("local_enabled")
+        if local_enabled is not None and not isinstance(local_enabled, bool):
+            result.errors.append("modules.local_enabled must be bool")
+        local_package = modules_cfg.get("local_package")
+        if local_package is not None and (not isinstance(local_package, str) or local_package.strip() == ""):
+            result.errors.append("modules.local_package must be non-empty str")
+    store_cfg = payload.get("store")
+    if isinstance(store_cfg, dict):
+        repo_url = store_cfg.get("repo_url")
+        if repo_url is None or str(repo_url).strip() == "":
+            result.errors.append("store.repo_url must be set when store is configured")
+        branch = store_cfg.get("branch", "main")
+        if not isinstance(branch, str) or branch.strip() == "":
+            result.errors.append("store.branch must be non-empty str")
+        ttl_value = store_cfg.get("refresh_ttl_s", 300)
+        if not isinstance(ttl_value, (int, float)) or float(ttl_value) < 0:
+            result.errors.append("store.refresh_ttl_s must be number >= 0")
+        install_mode = str(store_cfg.get("install_mode", "wheel")).strip().lower()
+        if install_mode not in {"wheel", "pip-git"}:
+            result.errors.append("store.install_mode must be 'wheel' or 'pip-git'")
+        trust_mode = str(store_cfg.get("trust", "pinned")).strip().lower()
+        if trust_mode not in {"pinned", "head"}:
+            result.errors.append("store.trust must be 'pinned' or 'head'")
+        allow_restart = store_cfg.get("allow_systemd_restart", False)
+        if not isinstance(allow_restart, bool):
+            result.errors.append("store.allow_systemd_restart must be bool")
+    result.warnings.extend(warnings)
+
+    result.ok = not result.errors
+    result.normalized = payload
+    return result
+
+
+def _normalize_dependencies(raw: dict[str, Any]) -> dict[str, dict[str, list[str]]]:
+    out: dict[str, dict[str, list[str]]] = {}
+    for module_id, dep_cfg in raw.items():
+        if not isinstance(module_id, str):
+            continue
+        key = module_id.strip()
+        if key == "":
+            continue
+        requires: list[str] = []
+        optional: list[str] = []
+        if isinstance(dep_cfg, list):
+            requires = [item.strip() for item in dep_cfg if isinstance(item, str) and item.strip() != ""]
+        elif isinstance(dep_cfg, dict):
+            req_values = dep_cfg.get("requires", [])
+            opt_values = dep_cfg.get("optional", [])
+            requires = [item.strip() for item in req_values if isinstance(item, str) and item.strip() != ""]
+            optional = [item.strip() for item in opt_values if isinstance(item, str) and item.strip() != ""]
+        requires = [item for item in requires if item != key]
+        optional = [item for item in optional if item != key and item not in requires]
+        out[key] = {
+            "requires": sorted(set(requires)),
+            "optional": sorted(set(optional)),
+        }
+    return out
+
+
+def _dependency_cycle_errors(dependencies: dict[str, dict[str, list[str]]]) -> list[str]:
+    errors: list[str] = []
+    state: dict[str, str] = {}
+
+    def visit(module_id: str, stack: list[str]) -> None:
+        current = state.get(module_id)
+        if current == "done":
+            return
+        if current == "visiting":
+            cycle = " -> ".join(stack + [module_id])
+            errors.append(f"dependency cycle detected: {cycle}")
+            return
+        state[module_id] = "visiting"
+        for required_id in dependencies.get(module_id, {}).get("requires", []):
+            if required_id in dependencies:
+                visit(required_id, stack + [module_id])
+        state[module_id] = "done"
+
+    for module_id in dependencies:
+        visit(module_id, [])
+    return errors
+
+
+def _expand_required_modules(seed: list[str], dependencies: dict[str, dict[str, list[str]]]) -> list[str]:
+    queue: deque[str] = deque(seed)
+    seen: set[str] = set(seed)
+    while queue:
+        module_id = queue.popleft()
+        for required_id in dependencies.get(module_id, {}).get("requires", []):
+            if required_id in seen:
+                continue
+            seen.add(required_id)
+            queue.append(required_id)
+    return sorted(seen)
+
+
+def validate_module_config(
+    module_id: str,
+    cfg_path: Path,
+    registry: ModuleRegistry,
+    *,
+    source: str = "auto",
+    plugin_specs: dict[str, PluginSpec] | None = None,
+    group: str = "oa.modules",
+    strict: bool = False,
+) -> ValidationResult:
+    del strict
+    result = ValidationResult(ok=True)
+    plugin_specs = dict(plugin_specs or {})
+
+    payload, errors = _load_json_file(cfg_path)
+    if payload is None:
+        result.ok = False
+        result.errors.extend(errors)
+        return result
+
+    selected = str(source).strip().lower() if source else "auto"
+    if selected not in {"auto", "local", "plugin"}:
+        result.ok = False
+        result.errors.append(f"invalid source for {module_id}: {source}")
+        return result
+
+    local_exists = importlib.util.find_spec(f"modules.{module_id}") is not None
+    has_plugin = module_id in plugin_specs
+    effective_source = selected
+    if selected == "auto":
+        if local_exists:
+            effective_source = "local"
+        elif has_plugin:
+            effective_source = "plugin"
+        else:
+            result.ok = False
+            result.errors.append(f"module import failed for {module_id}: no local or plugin source available")
+            return result
+    elif selected == "local" and not local_exists:
+        result.ok = False
+        result.errors.append(f"module import failed for {module_id}: local module missing")
+        return result
+    elif selected == "plugin" and not has_plugin:
+        result.ok = False
+        result.errors.append(f"module import failed for {module_id}: plugin entry point missing in {group}")
+        return result
+
+    try:
+        if effective_source == "local":
+            module_obj = importlib.import_module(f"modules.{module_id}")
+            class_name = None
+            try:
+                class_name = registry.get(module_id).class_name
+            except Exception:
+                class_name = None
+            if class_name and hasattr(module_obj, class_name):
+                module_cls = getattr(module_obj, class_name)
+            else:
+                module_cls = None
+                for value in module_obj.__dict__.values():
+                    if isinstance(value, type) and issubclass(value, BaseModule) and value is not BaseModule:
+                        if value.__module__ == module_obj.__name__:
+                            module_cls = value
+                            break
+                if module_cls is None:
+                    raise TypeError("no BaseModule subclass found")
+            module = module_cls()
+        else:
+            plugin_spec = plugin_specs[module_id]
+            if not plugin_spec.compatibility.ok:
+                result.ok = False
+                result.errors.append(
+                    f"plugin incompatible for {module_id}: {plugin_spec.compatibility.reason}"
+                )
+                return result
+            target = plugin_spec.load()
+            if isinstance(target, type):
+                try:
+                    module = target(module_id=module_id, runtime=None, config=payload)
+                except TypeError:
+                    try:
+                        module = target(runtime=None, config=payload)
+                    except TypeError:
+                        module = target()
+            else:
+                try:
+                    module = target(module_id=module_id, runtime=None, config=payload)
+                except TypeError:
+                    try:
+                        module = target(runtime=None, config=payload)
+                    except TypeError:
+                        module = target()
+        if not isinstance(module, BaseModule):
+            raise TypeError("module does not inherit BaseModule")
+        normalized = module.load_config(payload)
+        if not isinstance(normalized, dict):
+            raise TypeError("load_config must return dict")
+        result.normalized = normalized
+    except Exception as exc:
+        result.ok = False
+        result.errors.append(f"load_config failed for {module_id}: {exc}")
+        return result
+
+    log_level = payload.get("log_level")
+    if isinstance(log_level, str) and log_level.upper() not in _VALID_LOG_LEVELS:
+        result.warnings.append(
+            f"unknown log_level in {cfg_path.name}: {log_level}; valid={sorted(_VALID_LOG_LEVELS)}"
+        )
+
+    result.ok = not result.errors
+    return result
+
+
+def validate_all(
+    config_dir: Path,
+    *,
+    only_modules: list[str] | None = None,
+    strict: bool = False,
+    registry: ModuleRegistry | None = None,
+    plugin_group: str = "oa.modules",
+) -> ValidationReport:
+    report = ValidationReport(ok=True)
+    reg = registry or build_default_registry()
+
+    main_payload, main_path, main_warnings = load_main_config(config_dir)
+    main_result = ValidationResult(ok=True)
+    if main_payload is None:
+        main_result.ok = False
+        main_result.errors.extend(main_warnings)
+    else:
+        main_result = validate_main_config(main_path, strict=strict)
+        main_result.warnings.extend(main_warnings)
+
+    report.main = main_result
+    report.errors.extend(main_result.errors)
+    report.warnings.extend(main_result.warnings)
+
+    enabled_modules: list[str] = []
+    module_sources: dict[str, str] = {}
+    dependency_cfg: dict[str, dict[str, list[str]]] = {}
+    if main_result.normalized is not None:
+        enabled_modules = list(main_result.normalized.get("enabled_modules", []))
+        modules_cfg = dict(main_result.normalized.get("modules") or {})
+        module_sources = {
+            str(module_id): str(source)
+            for module_id, source in dict(modules_cfg.get("sources") or {}).items()
+        }
+        dependency_cfg = _normalize_dependencies(dict(modules_cfg.get("dependencies") or {}))
+        dep_errors = _dependency_cycle_errors(dependency_cfg)
+        if dep_errors:
+            main_result.ok = False
+            main_result.errors.extend(dep_errors)
+            report.errors.extend(dep_errors)
+
+    plugin_specs = discover_plugins(group=plugin_group)
+
+    base_ids = list(only_modules or enabled_modules or reg.list_ids())
+    module_ids = _expand_required_modules(base_ids, dependency_cfg)
+    for module_id in module_ids:
+        if module_id in reg.list_ids():
+            definition = reg.get(module_id)
+            cfg_path = config_dir / definition.config_file
+        else:
+            cfg_path = config_dir / f"{module_id}.json"
+        if not cfg_path.exists():
+            warning_result = ValidationResult(ok=True, warnings=[f"missing config file: {cfg_path}"])
+            report.modules[module_id] = warning_result
+            report.warnings.extend(warning_result.warnings)
+            continue
+
+        try:
+            module_result = validate_module_config(
+                module_id,
+                cfg_path,
+                reg,
+                source=module_sources.get(module_id, "auto"),
+                plugin_specs=plugin_specs,
+                group=plugin_group,
+                strict=strict,
+            )
+        except Exception as exc:
+            module_result = ValidationResult(ok=False, errors=[f"validation failed for {module_id}: {exc}"])
+
+        report.modules[module_id] = module_result
+        report.errors.extend(module_result.errors)
+        report.warnings.extend(module_result.warnings)
+
+    report.ok = len(report.errors) == 0
+    return report
+
+
+def render_report(report: ValidationReport, *, print_normalized: bool = False) -> str:
+    lines: list[str] = []
+
+    main_state = "OK" if report.main.ok else "ERROR"
+    lines.append(f"oa.json: {main_state}")
+    for err in report.main.errors:
+        lines.append(f"  error: {err}")
+    for warning in report.main.warnings:
+        lines.append(f"  warning: {warning}")
+    if print_normalized and report.main.normalized is not None:
+        lines.append(f"  normalized: {json.dumps(report.main.normalized, sort_keys=True)}")
+
+    for module_id in sorted(report.modules.keys()):
+        result = report.modules[module_id]
+        state = "OK" if result.ok else "ERROR"
+        lines.append(f"module {module_id}: {state}")
+        for err in result.errors:
+            lines.append(f"  error: {err}")
+        for warning in result.warnings:
+            lines.append(f"  warning: {warning}")
+        if print_normalized and result.normalized is not None:
+            lines.append(f"  normalized: {json.dumps(result.normalized, sort_keys=True)}")
+
+    lines.append(f"summary: errors={len(report.errors)} warnings={len(report.warnings)}")
+    return "\n".join(lines)
+
+
+def report_exit_code(report: ValidationReport, *, strict: bool = False) -> int:
+    if report.errors:
+        return 2
+    if strict and report.warnings:
+        return 1
+    return 0
+
+===== FILE: order_assistant/oa_core/registry.py =====
+"""Module definitions and global registry state store."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .exceptions import ModuleNotFoundError
+from .utils import atomic_write_json, now_ts, read_json
+
+LOG = logging.getLogger("oa.registry")
+
+
+@dataclass(frozen=True)
+class ModuleDefinition:
+    module_id: str
+    class_name: str
+    config_file: str
+
+
+class ModuleRegistry:
+    def __init__(self) -> None:
+        self._defs: dict[str, ModuleDefinition] = {}
+
+    def register(self, definition: ModuleDefinition) -> None:
+        self._defs[definition.module_id] = definition
+
+    def get(self, module_id: str) -> ModuleDefinition:
+        if module_id not in self._defs:
+            raise ModuleNotFoundError(f"unknown module id: {module_id}")
+        return self._defs[module_id]
+
+    def list_ids(self) -> list[str]:
+        return sorted(self._defs.keys())
+
+
+class RegistryStore:
+    """Persist global module runtime overview in one registry.json file."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        enabled: bool = True,
+        persist_interval_seconds: float = 5.0,
+    ) -> None:
+        self.path = path
+        self.enabled = enabled
+        self.persist_interval_seconds = max(0.0, float(persist_interval_seconds))
+        self._lock = threading.RLock()
+        self._state: dict[str, Any] = {
+            "schema_version": 1,
+            "updated_ts": 0.0,
+            "modules": {},
+        }
+        self._last_saved_ts = 0.0
+        if self.enabled:
+            self.load()
+
+    def load(self) -> None:
+        if not self.enabled:
+            return
+        payload = read_json(self.path, default={})
+        with self._lock:
+            modules = payload.get("modules")
+            self._state = {
+                "schema_version": int(payload.get("schema_version", 1)),
+                "updated_ts": float(payload.get("updated_ts", 0.0)),
+                "modules": dict(modules) if isinstance(modules, dict) else {},
+            }
+
+    def save(self, *, force: bool = False) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            now = now_ts()
+            if not force and self.persist_interval_seconds > 0:
+                if (now - self._last_saved_ts) < self.persist_interval_seconds:
+                    return
+            self._state["updated_ts"] = now
+            atomic_write_json(self.path, self._state)
+            self._last_saved_ts = now
+        LOG.debug("registry saved to %s", self.path)
+
+    def flush(self) -> None:
+        self.save(force=True)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            modules = {module_id: dict(entry) for module_id, entry in self._state["modules"].items()}
+            return {
+                "schema_version": int(self._state.get("schema_version", 1)),
+                "updated_ts": float(self._state.get("updated_ts", 0.0)),
+                "modules": modules,
+            }
+
+    def update_module(self, module_id: str, **fields: Any) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            modules = self._state.setdefault("modules", {})
+            current = dict(
+                modules.get(module_id)
+                or {
+                    "installed": False,
+                    "enabled": False,
+                    "running": False,
+                    "installed_version": "0.0.0",
+                    "installed_date": "1970-01-01",
+                    "last_seen_ts": 0.0,
+                    "last_start_ts": 0.0,
+                    "last_stop_ts": 0.0,
+                    "last_error_ts": 0.0,
+                    "last_error": None,
+                }
+            )
+            current.update(fields)
+            current["last_seen_ts"] = now_ts()
+            modules[module_id] = current
+        LOG.debug("registry updated for module %s fields=%s", module_id, sorted(fields.keys()))
+        self.save(force=False)
+
+    def enabled_modules(self) -> list[str]:
+        if not self.enabled:
+            return []
+        with self._lock:
+            modules = self._state.get("modules", {})
+            return sorted([module_id for module_id, data in modules.items() if bool(data.get("enabled"))])
+
+    def get_module(self, module_id: str) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
+        with self._lock:
+            entry = self._state.get("modules", {}).get(module_id)
+            if entry is None:
+                return None
+            return dict(entry)
+
+
+def build_default_registry() -> ModuleRegistry:
+    return ModuleRegistry()
+
+===== FILE: order_assistant/oa_core/module_discovery_local.py =====
+"""Local module discovery for repository modules package."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+
+def discover_local_modules(modules_pkg: str = "modules_local") -> list[str]:
+    pkg_path = Path(modules_pkg)
+    if not pkg_path.exists() or not pkg_path.is_dir():
+        return []
+    module_ids: list[str] = []
+    for item in sorted(pkg_path.glob("*.py")):
+        if item.name == "__init__.py":
+            continue
+        module_ids.append(item.stem)
+    return module_ids
+
+===== FILE: order_assistant/config/oa.json =====
+{
+  "enabled_modules": [],
+  "event_bus": {
+    "async_publish": true,
+    "enabled": true,
+    "queue_size": 2048,
+    "worker_threads": 1
+  },
+  "diagnostics": {
+    "error_grace_seconds": 60,
+    "heartbeat_stale_seconds": 30
+  },
+  "control_socket": {
+    "group": "oa",
+    "mode": "0660",
+    "path": "/run/oa/oa.sock"
+  },
+  "registry": {
+    "enabled": true,
+    "path": "state/registry.json",
+    "persist_interval_seconds": 5,
+    "restore_on_start": false
+  },
+  "logging": {
+    "console_enabled": true,
+    "console_level": "INFO",
+    "file_enabled": true,
+    "file_path": "logs/oa.log",
+    "format": "%(asctime)s %(levelname)s %(name)s: %(message)s",
+    "level_default": "INFO",
+    "retention_days": 14,
+    "rotation": {
+      "type": "time",
+      "when": "midnight"
+    },
+    "utc_timestamps": false
+  },
+  "logbook": {
+    "enabled": true,
+    "flush_each_write": true,
+    "include_data": true,
+    "max_lines": 5000,
+    "path": "state/events.log"
+  },
+  "services": {
+    "async_call": false,
+    "queue_size": 256,
+    "worker_threads": 1
+  },
+  "modules": {
+    "dependencies": {},
+    "local_enabled": false,
+    "local_package": "modules_local",
+    "sources": {}
+  },
+  "startup": {
+    "validate_config": false
+  }
+}
+
+===== FILE: order_assistant/README.md =====
+# Order Assistant (OA)
+
+Order Assistant (OA) is a Python runtime that manages modules as threads and supports:
+- load/unload at runtime
+- enable/disable per module
+- live config reload from JSON files
+- hot-reload via dynamic import
+- upgrade flow with persistent state
+- daemon `run/ctl`, diagnostics, logbook, validate-config
+
+Core package is `oa_core/`.
+Feature modules are plugin-based (`oa.modules`) and opt-in.
+Template modules live under `templates/modules/` and are not runtime-discovered.
+
+## Setup
+
+```bash
+cd /home/theo/Projekte/order_assistant
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+## Run
+
+```bash
+python3 oa.py run
+python3 oa.py ctl status
+python3 oa.py ctl list
+python3 oa.py ctl store list
+python3 oa.py ctl installed
+python3 oa.py ctl store install mqtt
+python3 oa.py ctl store upgrade
+python3 oa.py validate-config
+python3 oa.py validate-modules
+python3 oa.py diagnostics
+python3 oa.py logbook
+python3 oa.py info
+python3 oa.py version
+```
+
+## Config
+
+Main config path:
+- `config/oa.json`
+
+Store config is nested under `store` in `config/oa.json`:
+- `store.repo_url`: git URL of the monorepo (required)
+- `store.branch`: branch name (default `main`)
+- `store.cache_dir`: local store cache dir
+- `store.refresh_ttl_s`: refresh TTL in seconds (default `300`)
+- `store.install_mode`: `wheel` or `pip-git`
+- `store.trust`: `pinned` or `head`
+
+Dependency config:
+- define module dependencies in `modules.dependencies` in `config/oa.json`
+- `requires` are hard dependencies (must start first)
+- `optional` are best-effort dependencies
+- OA resolves start order deterministically and detects cycles
+
+## Control socket
+
+Default socket path:
+- `/run/oa/oa.sock`
+
+Fallback when `/run` is not writable:
+- `state/oa.sock`
+
+## Plugin discovery
+
+Primary entry point group:
+- `oa.modules`
+
+## Plugins
+
+Install the example plugin package from this repo:
+
+```bash
+pip install -e examples/plugin_example_archiver
+python3 oa.py validate-config --module archiver_plugin
+python3 oa.py ctl enable archiver_plugin
+```
+
+See `docs/plugins.md` for packaging and release workflow.
+
+## New module template
+
+Use the golden module generator:
+
+```bash
+python3 scripts/oa_new_module.py --id my_module
+```
+
+Guide: `templates/MODULE_AUTHORING.md`
+
+## Service deployment
+
+Use:
+- `deploy/oa.service`
+- `deploy/oa.tmpfiles`
+- `deploy/oa-sudoers-example` (optional)
+
+See `docs/runbook.md` for installation steps.
+
+## Logging
+
+Logger root is `oa`:
+- `oa`
+- `oa.manager`
+- `oa.services`
+- `oa.event_bus`
+- `oa.module.<module_id>`
+
+Default logfile:
+- `logs/oa.log`
+
+## MQTT
+
+If `mqtt` is enabled:
+- command prefix default: `oa/command`
+- status topic default: `oa/status`
+
+## Tests
+
+```bash
+pytest -q
+```
+
+Framework audit hardening is covered by tests for:
+- repeated lifecycle operations and manager stability
+- concurrent control calls and queue backpressure paths
+- atomic persistence failure paths
+- plugin compatibility/deprecation failure handling
+
+===== FILE: order_assistant/docs/config.md =====
+# Config
+
+## Paths
+
+- Global runtime config: `config/oa.json`
+- Per module config: `config/<module_id>.json`
+
+## oa.json
+
+Example:
+
+```json
+{
+  "enabled_modules": [],
+  "diagnostics": {
+    "heartbeat_stale_seconds": 30,
+    "error_grace_seconds": 60
+  },
+  "registry": {
+    "enabled": true,
+    "path": "state/registry.json",
+    "restore_on_start": false,
+    "persist_interval_seconds": 5
+  },
+  "control_socket": {
+    "path": "/run/oa/oa.sock",
+    "mode": "0660",
+    "group": "oa"
+  },
+  "startup": {
+    "validate_config": false
+  },
+  "event_bus": {
+    "enabled": true,
+    "async_publish": true,
+    "queue_size": 2048,
+    "worker_threads": 1
+  },
+  "services": {
+    "async_call": false,
+    "queue_size": 256,
+    "worker_threads": 1
+  },
+  "modules": {
+    "sources": {},
+    "dependencies": {},
+    "local_enabled": false,
+    "local_package": "modules_local"
+  },
+  "store": {
+    "repo_url": "git@dev.example:oa/store.git",
+    "branch": "main",
+    "cache_dir": "/var/lib/oa/store_cache",
+    "refresh_ttl_s": 300,
+    "install_mode": "wheel",
+    "trust": "pinned",
+    "allow_systemd_restart": false
+  },
+  "logbook": {
+    "enabled": true,
+    "path": "state/events.log",
+    "max_lines": 5000,
+    "flush_each_write": true,
+    "include_data": true
+  },
+  "logging": {
+    "level_default": "INFO",
+    "console_enabled": true,
+    "console_level": "INFO",
+    "file_enabled": true,
+    "file_path": "logs/oa.log",
+    "rotation": { "type": "time", "when": "midnight" },
+    "retention_days": 14,
+    "utc_timestamps": false,
+    "format": "%(asctime)s %(levelname)s %(name)s: %(message)s"
+  }
+}
+```
+
+Diagnostics keys:
+- `diagnostics.heartbeat_stale_seconds`: stale heartbeat threshold.
+- `diagnostics.error_grace_seconds`: duration where recent errors force health=`error`.
+
+Registry keys:
+- `registry.enabled`: enable global registry persistence.
+- `registry.path`: registry file path (default `state/registry.json`).
+- `registry.restore_on_start`: restore enabled modules from registry in `run` mode.
+- `registry.persist_interval_seconds`: write debounce interval.
+
+Control socket keys:
+- `control_socket.path`: socket path used by daemon and `ctl`.
+- `control_socket.mode`: unix socket file mode as octal string, example `"0660"`.
+- `control_socket.group`: optional group name for socket ownership. Empty means no group change.
+
+Startup keys:
+- `startup.validate_config`: run preflight config validation at daemon startup. If errors exist, startup aborts.
+
+Conflict rule:
+- if `registry.restore_on_start=true`, registry enabled-state wins for daemon startup.
+- if disabled or registry has no enabled modules, `enabled_modules` from config is used.
+
+Event bus keys:
+- `event_bus.enabled`: enable/disable event bus runtime.
+- `event_bus.async_publish`: use worker queue for publish dispatch.
+- `event_bus.queue_size`: async queue capacity.
+- `event_bus.worker_threads`: number of worker threads.
+
+Services keys:
+- `services.async_call`: enable async service worker queue.
+- `services.queue_size`: async service queue capacity.
+- `services.worker_threads`: number of service workers.
+
+Module source keys:
+- `modules.sources`: mapping of `module_id -> source`.
+- source values:
+  - `auto`: plugin entry point; local is considered only when `modules.local_enabled=true`.
+  - `local`: force local import from `modules.local_package`.
+  - `plugin`: force plugin entry point in group `oa.modules`.
+- `modules.local_enabled`: enable local package discovery (default `false`).
+- `modules.local_package`: package name for local development modules (default `modules_local`).
+
+Module dependency keys:
+- `modules.dependencies`: mapping of `module_id -> dependency config`.
+- dependency config formats:
+  - list shorthand: `["dep_a", "dep_b"]` means required dependencies.
+  - object form:
+    - `requires`: hard dependencies. OA starts/enables them first. Missing ones are errors.
+    - `optional`: soft dependencies. OA tries to start them first, but continues if unavailable.
+- start order is deterministic via topological sort over `requires`.
+- cycles in `requires` are rejected by `validate-config` and at runtime.
+
+Store keys:
+- `store.repo_url`: git URL of the module monorepo.
+- `store.branch`: branch used for refresh/list operations.
+- `store.cache_dir`: local cache path (repo clone and wheels).
+- `store.refresh_ttl_s`: fetch TTL in seconds (default `300`).
+- `store.install_mode`: `wheel` or `pip-git`.
+- `store.trust`: `pinned` or `head`.
+- `store.allow_systemd_restart`: allow restart request flag after install/upgrade.
+
+Dependency merge rule:
+- module code declares defaults via `get_manifest()` (`requires_modules`, `optional_modules`).
+- config `modules.dependencies` extends those defaults.
+- merge strategy is union (config adds, does not delete module-declared dependencies).
+
+Dependency policy separation:
+- module dependencies (`requires_modules`, `optional_modules`):
+  - affect start order and enable cascade.
+- service dependencies (`requires_services`, `optional_services`):
+  - do not affect topological order directly.
+  - checked at startup; strict policy can block start, degraded policy allows start with missing dependencies.
+
+Status dependency diagnostics fields:
+- `dependencies.modules.required_missing`
+- `dependencies.modules.optional_missing`
+- `dependencies.services.required_missing`
+- `dependencies.services.optional_missing`
+- `dependencies.policy_applied`
+- `dependencies.waited_s`
+
+Plugin compatibility diagnostics:
+- if plugin metadata is missing, plugin is incompatible.
+- if `requires_oa` does not match `OA_VERSION`, plugin is incompatible.
+- if `requires_module_api` does not match `MODULE_API_VERSION`, plugin is incompatible.
+- `module.status` includes plugin compatibility details:
+  - `plugin_version`
+  - `requires_oa`
+  - `requires_module_api`
+  - `compatibility.ok` and `compatibility.reason`
+
+Logbook keys:
+- `logbook.enabled`: enable lightweight event journal.
+- `logbook.path`: JSONL output file path.
+- `logbook.max_lines`: keep only newest N entries.
+- `logbook.retention_days`: optional time-based retention.
+- `logbook.flush_each_write`: flush file after each append.
+- `logbook.include_data`: include event payload in entries.
+
+Logging keys:
+- `logging.level_default`: fallback level for oa core and modules.
+- `logging.console_enabled`: enable stdout/stderr logging.
+- `logging.console_level`: level for console handler.
+- `logging.file_enabled`: enable file logging.
+- `logging.file_path`: target log file.
+- `logging.rotation`: either time-based or size-based rotation.
+- `logging.retention_days`: retention for rotated logs (time rotation).
+- `logging.utc_timestamps`: use UTC timestamps if true.
+- `logging.format`: shared message format.
+
+## Module config rules
+
+- Must be valid JSON object.
+- Validation is module specific via `load_config`.
+- Defaults are injected by `load_config`.
+- Runtime reload uses `reload-config <module_id>` or web endpoint.
+- Optional `log_level` overrides this module logger only.
+
+Use `python3 oa.py validate-config --print-normalized` to view normalized configs.
+Use `--strict` to make warnings return non-zero (exit code `1`).
+Deprecation warnings are reported under warnings and also count in strict mode.
+
+## Live config workflow
+
+1. Edit `config/<module_id>.json`.
+2. Execute `python oa.py reload-config <module_id>`.
+3. Manager validates and checks `diff_config(old, new)`.
+4. If `requires_restart=false`: config applies live.
+5. If `requires_restart=true`: manager performs stop/start if module is running.
+
+`log_level` should usually apply live without restart.
+
+===== FILE: order_assistant/docs/architecture.md =====
+# Architecture
+
+## Overview
+
+Order Assistant consists of:
+- `oa.py`: CLI entry point.
+- `oa_core/`: lifecycle, manager, registry, config/state persistence.
+- `oa_core/runtime.py`: shared runtime container.
+- `oa_core/manifest.py`: unified module manifest.
+- `oa_core/event_bus.py`: event publish/subscribe layer.
+- `oa_core/services.py`: central service registry (HA-like).
+- core control plane services are always active (control socket, registry/state, diagnostics, logbook, config loader).
+- feature modules are opt-in and start empty on first boot.
+- plugin entry points group `oa.modules` for separately distributed modules.
+- `templates/modules/`: module blueprints/examples, never discovered at runtime.
+- optional local development package (default disabled): `modules_local/`.
+- `config/`: JSON config per module.
+- `state/`: persisted module state per module.
+  - schema-versioned per module via `state_schema_version`.
+- `state/registry.json`: global registry-state for recovery and overview.
+- `state/events.log`: lightweight event journal (logbook).
+
+## Runtime
+
+1. `oa.py` reads `config/oa.json`.
+2. Logging is initialized.
+3. `CommunicationManager` is created with registry, config dir, state dir.
+   Module source is selected per module: `auto|local|plugin`.
+   Module manifest is cached as single source of truth for module metadata.
+4. Enabled feature modules from oa config/registry are started (can be zero).
+5. CLI command is executed.
+6. Manager persists state and stops all modules on exit.
+
+State persistence lifecycle:
+- module state is loaded and schema-migrated before `import_state`.
+- schema migration is independent from module semantic version upgrade.
+- upgrade flow receives migrated state in `UpgradeContext.old_state`.
+
+## Global Registry State
+
+`state/registry.json` is the single persisted overview across all modules:
+- known module ids
+- enabled/running flags
+- installed version/date
+- last_seen_ts, last_start_ts, last_stop_ts
+- last_error_ts, last_error
+
+Registry updates are written on lifecycle/config/upgrade actions and error paths.
+Writes are atomic (temp file + rename).
+
+Daemon recovery mode:
+- if `registry.restore_on_start=true`, startup tries to restore enabled modules from registry.
+- otherwise startup uses `enabled_modules` from config.
+
+## Event Bus and Services
+
+OA runtime exposes:
+- Event Bus: modules publish events and subscribe to event types.
+- Service Registry: modules/core register services and call by name.
+- Module diagnostics/health: standard counters, heartbeat, cycle timings.
+- Logbook light: EventBus subscriber writing JSONL entries for key lifecycle events.
+
+Hardening guarantees:
+- EventBus async queue uses bounded buffering and drop-on-pressure policy.
+- ServiceRegistry async queue uses bounded buffering and explicit failure on shutdown/full queue.
+- Both EventBus and ServiceRegistry expose runtime metrics (`queue_size`, `queue_maxsize`,
+  `dropped_total`, `failed_total`, `stopping`) for diagnostics.
+
+Core registers HA-like services:
+- `module.enable`
+- `module.disable`
+- `module.reload_config`
+- `module.hot_reload`
+- `module.upgrade`
+- `module.status`
+- `module.list`
+- `logbook.tail`
+
+Modules should use `services.call(...)` instead of direct cross-imports.
+
+## CommunicationManager
+
+`CommunicationManager` controls:
+- load/hot-reload
+- enable/disable
+- status
+- config reload
+- upgrade
+
+This is the single control surface used by CLI and communication modules.
+
+Dependency policy model:
+- Module dependencies:
+  - from module manifest (`requires_modules`, `optional_modules`)
+  - extended by config (`modules.dependencies`) via union merge
+  - drive topological start order and enable cascade
+- Service dependencies:
+  - from module manifest (`requires_services`, `optional_services`)
+  - checked before module start based on policy (`strict|degraded`)
+  - do not directly change topological sort
+
+Status output includes dependency health:
+- missing required/optional modules
+- missing required/optional services
+- applied policy and waiting duration
+
+## Plugin discovery and source selection
+
+Discovery is handled by `oa_core/plugin_discovery.py` via `importlib.metadata.entry_points`.
+
+Entry point group:
+- `oa.modules`
+
+Entry point name:
+- `module_id`
+
+Compatibility contract:
+- OA exports `OA_VERSION` and `MODULE_API_VERSION`.
+- Plugin metadata must provide:
+  - `plugin_version`
+  - `requires_oa`
+  - `requires_module_api`
+- optional:
+  - `plugin_id` (default: module id)
+  - `capabilities` list
+
+Version gates:
+- `requires_oa` is validated against `OA_VERSION`.
+- `requires_module_api` is validated against `MODULE_API_VERSION`.
+- incompatible plugins are rejected before start and emit `plugin.incompatible`.
+
+Selection rule:
+- default boot policy: plugin-only discovery for feature modules.
+- `local` source is optional and disabled by default.
+- if local development is enabled (`modules.local_enabled=true`), `modules.local_package` is used.
+
+Plugin metadata (distribution/version/import path) is exposed in status output under `source`.
+
+Deprecation policy:
+- centralized helper `oa_core.deprecations.warn_deprecated`
+- warning logger namespace: `oa.deprecation`
+- runtime deprecations are emitted as `runtime.deprecated` events and written to logbook
+
+## Failure isolation
+
+- Module exceptions are isolated in thread guards.
+- Manager catches errors during status collection.
+- One failing module does not crash manager runtime.
+- Repeated lifecycle operations (`enable/disable/stop_all`) are idempotent-safe.
+- Concurrent manager actions are serialized via manager lock to avoid state races.
+- Persistence paths keep atomic-write guarantees; failed writes do not corrupt existing JSON files.
+
+===== FILE: order_assistant/docs/plugins.md =====
+# Plugins
+
+## Overview
+
+Order Assistant supports externally distributed modules via Python entry points in group `oa.modules`.
+Feature modules are installable only when packaged as plugins (entry points).
+Template examples live under `templates/modules/` and are never runtime-discovered.
+
+Compatibility gates are enforced before plugin start:
+- `requires_oa` must match current `OA_VERSION`
+- `requires_module_api` must match current `MODULE_API_VERSION`
+
+Deprecation policy:
+- deprecations are logged via `oa.deprecation`, exposed as validate warnings, and emitted to logbook as runtime deprecation events when runtime is active.
+
+## Build a plugin
+
+1. Start from `templates/plugin_template/`.
+2. Set package name and module id.
+3. Keep entry point mapping:
+
+```toml
+[project.entry-points."oa.modules"]
+my_module = "oa_plugin_template.plugin:create_module"
+```
+
+4. Provide metadata in plugin module:
+
+```python
+PLUGIN_METADATA = {
+  "plugin_version": "0.1.0",
+  "requires_oa": ">=1.0,<2.0",
+  "requires_module_api": "==1"
+}
+```
+
+## Test and build
+
+Inside plugin repo:
+
+```bash
+pip install -e ".[dev]"
+pytest -q
+python -m build
+python -m twine check dist/*
+```
+
+Template shortcut:
+
+```bash
+./scripts/release_check.sh
+```
+
+## Publish a wheel
+
+Typical flow:
+1. Bump version in `pyproject.toml` and `CHANGELOG.md`.
+2. Build artifacts (`python -m build`).
+3. Validate metadata (`twine check dist/*`).
+4. Upload to your index (for example with twine).
+
+## Install on target host
+
+```bash
+pip install <plugin-wheel-or-index-ref>
+python3 oa.py validate-config --module my_module
+python3 oa.py ctl enable my_module
+```
+
+For strict plugin source usage, set in `config/oa.json`:
+
+```json
+{
+  "modules": {
+    "sources": {
+      "my_module": "plugin"
+    },
+    "local_enabled": false
+  }
+}
+```
+
+## Upgrade story
+
+SemVer recommendations:
+- patch: bugfix, no behaviour break
+- minor: backward compatible feature
+- major: breaking changes
+
+Runtime notes:
+- production upgrade path: `pip install -U <plugin>` + service restart
+- OA `hot-reload` is useful for development, but package upgrades in production should use process restart
+- module `upgrade()` handles module-level state migration when plugin/module version changes
+- installed module versions are persisted in module state and registry for visibility
+
+## Troubleshooting
+
+- `plugin incompatible`:
+  - check `requires_oa` and `requires_module_api` in metadata
+  - run `python3 oa.py validate-config --module <id>`
+- plugin not discovered:
+  - verify entry point group/name and installation environment
+- plugin loads local file instead:
+  - set `modules.sources.<id> = "plugin"`
+
+===== FILE: order_assistant/docs/runbook.md =====
+# Runbook
+
+## Quick checks
+
+```bash
+python3 oa.py validate-config
+python3 oa.py run
+python3 oa.py ctl status
+python3 oa.py ctl list
+python3 oa.py info
+```
+
+Expected first-start behavior:
+- `python3 oa.py ctl list` returns empty feature module list.
+- `python3 oa.py ctl status` reports core status plus `feature modules: 0 installed, 0 enabled, 0 running`.
+- `python3 oa.py ctl list --core` returns core services.
+
+Validate exit codes:
+- `0`: all checks passed
+- `1`: warnings only with `--strict`
+- `2`: validation errors
+
+Diagnostics exit codes:
+- `0`: diagnostics query succeeded
+- `2`: daemon not reachable or diagnostics query failed
+
+## Operation as task/daemon
+
+```bash
+python3 oa.py run
+```
+
+Stop with:
+- `Ctrl+C` in foreground mode
+- `SIGTERM` if managed by systemd/service manager
+
+Startup source for enabled modules:
+- default: `config/oa.json -> enabled_modules`
+- with `registry.restore_on_start=true`: restore from `state/registry.json`
+
+## systemd installation
+
+1. Optional: create service user and group.
+```bash
+sudo useradd --system --home /home/<USER>/Projekte/order_assistant --shell /usr/sbin/nologin oa
+sudo groupadd --force oa
+```
+2. Copy deployment files.
+```bash
+sudo cp deploy/oa.service /etc/systemd/system/oa.service
+sudo cp deploy/oa.tmpfiles /etc/tmpfiles.d/oa.conf
+```
+3. Reload systemd and create runtime paths.
+```bash
+sudo systemctl daemon-reload
+sudo systemd-tmpfiles --create
+```
+4. Enable and start service.
+```bash
+python3 oa.py validate-config --strict
+sudo systemctl enable --now oa
+```
+5. Follow logs.
+```bash
+journalctl -u oa -f
+```
+
+Notes:
+- `RuntimeDirectory=oa` in the service creates `/run/oa`.
+- Default socket path is `/run/oa/oa.sock`.
+- Without runtime directory, default fallback preference is `state/oa.sock`.
+- Socket mode/group come from `config/oa.json -> control_socket`.
+- If `/run` is not writable for process user, fallback is `state/oa.sock`.
+- For delegated `ctl` access, see `deploy/oa-sudoers-example`.
+
+## Local control commands
+
+```bash
+python3 oa.py ctl store list
+python3 oa.py ctl store refresh
+python3 oa.py ctl installed
+python3 oa.py ctl store install mqtt
+python3 oa.py ctl store install mqtt --ref v1.2.0 --no-enable
+python3 oa.py ctl store remove mqtt
+python3 oa.py ctl store upgrade
+python3 oa.py ctl store upgrade mqtt
+python3 oa.py ctl enable archiver
+python3 oa.py ctl disable archiver
+python3 oa.py ctl reload-config archiver
+python3 oa.py ctl hot-reload archiver
+python3 oa.py ctl upgrade archiver
+```
+
+`reload-config` may be live or restart-required depending on module `diff_config`.
+Run `validate-config` before reload in production.
+
+Store behavior:
+- `ctl` commands try the control socket first (`/run/oa/oa.sock`).
+- If daemon is offline, OA falls back to local execution via the same manager code path.
+- Store cache and wheels should be persisted under `/var/lib/oa/store_cache` for systemd deployments.
+
+Socket override:
+
+```bash
+python3 oa.py ctl --socket /run/oa/oa.sock status
+```
+
+Plugin operations:
+
+```bash
+pip install -e examples/plugin_example_archiver
+python3 oa.py validate-config --module archiver_plugin
+python3 oa.py ctl enable archiver_plugin
+```
+
+If plugin loading is required, set:
+- `config/oa.json -> modules.sources.archiver_plugin = "plugin"`
+
+Diagnostics commands:
+
+```bash
+python3 oa.py diagnostics
+python3 oa.py diagnostics --module archiver
+python3 oa.py diagnostics --degraded-only
+python3 oa.py diagnostics --json
+python3 oa.py diagnostics --watch 2
+```
+
+Interpretation:
+- `health=ok`: module heartbeat and cycle times are healthy.
+- `health=degraded`: stale heartbeat or high cycle time.
+- `health=error`: recent module error.
+- diagnostics output also includes runtime queue metrics for `event_bus` and `services`
+  (published/completed/dropped counters, queue size/max size, stopping flag).
+
+Logbook commands:
+
+```bash
+python3 oa.py logbook
+python3 oa.py logbook --tail 200
+python3 oa.py logbook --since-minutes 60
+python3 oa.py logbook --module archiver
+python3 oa.py logbook --event "module.*"
+python3 oa.py logbook --json
+```
+
+State tools (no daemon required, local file access):
+
+```bash
+python3 oa.py state dump archiver
+python3 oa.py state dump archiver --module-only
+python3 oa.py state dump archiver --meta-only
+python3 oa.py state validate archiver
+python3 oa.py state validate archiver --strict
+python3 oa.py state validate archiver --fix
+```
+
+State command exit codes:
+- `0`: valid / success
+- `1`: warnings (non-strict validate)
+- `2`: errors (or dump read/file errors)
+
+## Logs
+
+- Daemon startup logs include active socket path.
+- Module errors are isolated and logged per module.
+- Logger names:
+  - `oa`
+  - `oa.manager`
+  - `oa.runtime`
+  - `oa.event_bus`
+  - `oa.services`
+  - `oa.module.<module_id>`
+- File logs rotate and retain centrally via `config/oa.json -> logging`.
+- For systemd/journald operation, keep `logging.console_enabled=true`.
+
+## Troubleshooting socket
+
+- Module not loading:
+  - Check module source setting in `config/oa.json -> modules.sources`.
+  - For `local`, verify `modules/<module_id>.py` exists.
+  - For `plugin`, verify entry point `oa.modules` is installed.
+  - Check import/class or plugin factory signature.
+- Config errors:
+  - Validate JSON syntax.
+  - Verify value ranges from module `load_config`.
+- Upgrade not triggered:
+  - Ensure `to_version` is newer SemVer than `installed_version`.
+- Web server not reachable:
+  - Verify `web` is enabled in `config/oa.json`.
+  - Verify host/port in `config/web.json`.
+- MQTT commands not working:
+  - Verify module `mqtt` is enabled.
+  - If `paho-mqtt` is missing, module runs stub mode only.
+- `ctl` returns `OA daemon not running`:
+  - Verify daemon process is active.
+  - Check socket file exists in `/run/oa/oa.sock` or `state/oa.sock`.
+  - Validate user permissions on socket path.
+- `ctl` returns permission denied:
+  - Check `control_socket.mode` and `control_socket.group` in `config/oa.json`.
+  - Verify your user is in the configured socket group.
+  - Re-login after changing group membership.
+- Log file grows too fast:
+  - Switch to size rotation with `logging.rotation.type = "size"`.
+  - Reduce module verbosity via `config/<module_id>.json -> log_level`.
+- Module logger level did not change:
+  - Run `reload-config <module_id>` after changing `log_level`.
+- Reload triggered restart unexpectedly:
+  - Check module `diff_config` logic and changed keys.
+  - Review `config_reload.reason` in command output.
+- Event handlers seem delayed:
+  - Check `event_bus.async_publish` and worker/queue settings in `config/oa.json`.
+  - Check diagnostics runtime metrics for `event_bus.dropped_total` and queue saturation.
+- Service call errors:
+  - Confirm service name exists via runtime services list or module load state.
+  - Check diagnostics runtime metrics for `services.dropped_total` and `services.failed_total`.
+- Module fails to start due to missing dependencies:
+  - inspect `status.dependencies.modules.required_missing`
+  - inspect `status.dependencies.services.required_missing`
+  - check `status.dependencies.policy_applied` (`strict` blocks, `degraded` continues)
+  - review `status.dependencies.waited_s` for service wait time
+- Health is `degraded`:
+  - Check heartbeat freshness and cycle timing diagnostics.
+  - Validate module loop is running and calling `heartbeat()`.
+- Unexpected startup modules after restart:
+  - Check `registry.restore_on_start` in `config/oa.json`.
+  - Inspect `state/registry.json` `enabled` flags.
+- Deprecation warnings:
+  - check logger `oa.deprecation`
+  - run `python3 oa.py validate-config --strict` to fail CI on warnings
+  - migrate legacy keys/groups shown in warning messages
+- Quick runtime facts:
+  - `python3 oa.py info` prints OA version, module API version, python version, active config path, and socket path.
+
+## Safe shutdown
+
+`oa.py` always calls `manager.stop_all()` in `finally`, ensuring clean thread stop via event.
+
+===== FILE: order_assistant/tests/test_control_socket.py =====
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from oa_core.control_socket import ControlSocketServer, send_command
+from oa_core.module_manager import CommunicationManager
+from oa_core.registry import ModuleDefinition, ModuleRegistry
+
+
+def test_control_socket_status_enable_disable(tmp_path: Path) -> None:
+    config_dir = tmp_path / "config"
+    state_dir = tmp_path / "state"
+    config_dir.mkdir()
+    state_dir.mkdir()
+    (config_dir / "archiver.json").write_text(
+        '{"interval_seconds": 0.01, "max_batch_size": 50}\n',
+        encoding="utf-8",
+    )
+
+    registry = ModuleRegistry()
+    registry.register(
+        ModuleDefinition(
+            module_id="archiver",
+            class_name="ArchiverModule",
+            config_file="archiver.json",
+        )
+    )
+    manager = CommunicationManager(registry=registry, config_dir=config_dir, state_dir=state_dir)
+    stop_event = threading.Event()
+    socket_path = tmp_path / "oa.sock"
+    server = ControlSocketServer(manager=manager, socket_path=socket_path, stop_event=stop_event)
+    try:
+        server.start()
+    except RuntimeError as exc:
+        if "Operation not permitted" in str(exc):
+            pytest.skip("UNIX sockets not permitted in this environment")
+        raise
+    try:
+        status_resp = send_command(socket_path, {"cmd": "status"})
+        assert status_resp["ok"] is True
+        assert status_resp["result"]["features"]["installed"] == 0
+        assert status_resp["result"]["core"]["count"] > 0
+
+        enable_resp = send_command(socket_path, {"cmd": "enable", "module_id": "archiver"})
+        assert enable_resp["ok"] is True
+        assert enable_resp["result"]["enabled"] is True
+        assert enable_resp["result"]["running"] is True
+
+        disable_resp = send_command(socket_path, {"cmd": "disable", "module_id": "archiver"})
+        assert disable_resp["ok"] is True
+        assert disable_resp["result"]["enabled"] is False
+    finally:
+        server.stop()
+        manager.stop_all()
+
+
+def test_control_socket_daemon_not_running(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="OA daemon not running"):
+        send_command(tmp_path / "missing.sock", {"cmd": "status"}, timeout=0.2)
+
+===== FILE: order_assistant/tests/test_boot_core_only.py =====
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from oa_core.module_manager import CommunicationManager
+from oa_core.registry import ModuleRegistry
+
+
+def test_boot_core_only_has_zero_feature_modules(tmp_path: Path) -> None:
+    config_dir = tmp_path / "config"
+    state_dir = tmp_path / "state"
+    config_dir.mkdir()
+    state_dir.mkdir()
+
+    manager = CommunicationManager(registry=ModuleRegistry(), config_dir=config_dir, state_dir=state_dir)
+    try:
+        payload = manager.execute("status")
+        assert "core" in payload
+        assert payload["core"]["count"] > 0
+        assert payload["features"]["installed"] == 0
+        assert payload["features"]["enabled"] == 0
+        assert payload["features"]["running"] == 0
+        assert "feature modules: 0 installed, 0 enabled, 0 running" == payload["message"]
+    finally:
+        manager.stop_all()
+        manager.runtime.close()
+
+===== FILE: order_assistant/tests/test_ctl_list_empty_on_fresh_install.py =====
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import oa
+from oa_core.module_manager import CommunicationManager
+from oa_core.registry import ModuleRegistry
+
+
+def test_ctl_list_empty_and_core_visible(monkeypatch, tmp_path: Path, capsys) -> None:
+    config_dir = tmp_path / "config"
+    state_dir = tmp_path / "state"
+    config_dir.mkdir()
+    state_dir.mkdir()
+
+    cfg = {
+        "control_socket": {"path": str(tmp_path / "missing.sock")},
+        "modules": {"local_enabled": False, "local_package": "modules_local", "sources": {}, "dependencies": {}},
+    }
+
+    monkeypatch.setattr(oa, "_load_main_config", lambda root: (cfg, root / "config" / "oa.json"))
+    monkeypatch.setattr(oa, "send_command", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("down")))
+    monkeypatch.setattr(
+        oa,
+        "create_manager",
+        lambda root: (
+            cfg,
+            CommunicationManager(
+                registry=ModuleRegistry(),
+                config_dir=config_dir,
+                state_dir=state_dir,
+                local_modules_cfg={"enabled": False, "package": "modules_local"},
+            ),
+        ),
+    )
+
+    args_list = argparse.Namespace(
+        socket_path=None,
+        ctl_command="list",
+        ctl_arg1=None,
+        ctl_arg2=None,
+        store_ref=None,
+        show_core=False,
+        no_enable=False,
+    )
+    rc_list = oa.run_ctl(tmp_path, args_list)
+    out_list = capsys.readouterr().out
+    payload_list = json.loads(out_list)
+
+    args_core = argparse.Namespace(
+        socket_path=None,
+        ctl_command="list",
+        ctl_arg1=None,
+        ctl_arg2=None,
+        store_ref=None,
+        show_core=True,
+        no_enable=False,
+    )
+    rc_core = oa.run_ctl(tmp_path, args_core)
+    out_core = capsys.readouterr().out
+    payload_core = json.loads(out_core)
+
+    assert rc_list == 0
+    assert payload_list["result"]["count"] == 0
+    assert payload_list["result"]["modules"] == []
+
+    assert rc_core == 0
+    assert payload_core["result"]["count"] > 0
+    assert len(payload_core["result"]["core"]) > 0
+
+===== FILE: order_assistant/tests/test_templates_not_discovered.py =====
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from oa_core.exceptions import ModuleLoadError
+from oa_core.module_manager import ModuleManager
+from oa_core.registry import ModuleRegistry
+
+
+def test_templates_package_not_discovered_when_local_disabled(tmp_path: Path) -> None:
+    templates_pkg = tmp_path / "templates"
+    templates_mod = templates_pkg / "modules"
+    templates_mod.mkdir(parents=True)
+    (templates_pkg / "__init__.py").write_text("\n", encoding="utf-8")
+    (templates_mod / "__init__.py").write_text("\n", encoding="utf-8")
+    (templates_mod / "demo.py").write_text(
+        """
+from oa_core.module_base import BaseModule
+
+class DemoModule(BaseModule):
+    module_id = "demo"
+    version = "1.0.0"
+    version_date = "2026-02-08"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    config_dir = tmp_path / "config"
+    state_dir = tmp_path / "state"
+    config_dir.mkdir()
+    state_dir.mkdir()
+    (config_dir / "demo.json").write_text("{}\n", encoding="utf-8")
+
+    sys.path.insert(0, str(tmp_path))
+    try:
+        manager = ModuleManager(
+            registry=ModuleRegistry(),
+            config_dir=config_dir,
+            state_dir=state_dir,
+            local_modules_cfg={"enabled": False, "package": "templates.modules"},
+            module_sources={"demo": "auto"},
+        )
+        with pytest.raises(ModuleLoadError, match="no module source found"):
+            manager.load_module("demo")
+    finally:
+        sys.path = [entry for entry in sys.path if entry != str(tmp_path)]
+
+===== FILE: order_assistant/templates/modules/README.md =====
+# Module Templates
+
+This directory contains blueprint modules and examples only.
+
+They are not discovered or loaded by OA runtime boot policy.
+
+Feature module discovery is plugin-first via entry points (`oa.modules`).
+Local development modules are optional and must be explicitly enabled via `config/oa.json`:
+
+```json
+{
+  "modules": {
+    "local_enabled": true,
+    "local_package": "modules_local"
+  }
+}
+```
+

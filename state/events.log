@@ -1,0 +1,10 @@
+{"data": {"module_id": "archiver"}, "event_type": "module.stopped", "level": "INFO", "message": "module archiver stopped", "module_id": "archiver", "ts": 1770579467.0099268}
+{"data": {"module_id": "archiver"}, "event_type": "module.disabled", "level": "INFO", "message": "module archiver disabled", "module_id": "archiver", "ts": 1770579467.0099602}
+{"data": {"module_id": "mqtt"}, "event_type": "module.stopped", "level": "INFO", "message": "module mqtt stopped", "module_id": "mqtt", "ts": 1770579467.0106578}
+{"data": {"module_id": "mqtt"}, "event_type": "module.disabled", "level": "INFO", "message": "module mqtt disabled", "module_id": "mqtt", "ts": 1770579467.0106776}
+{"data": {"module_id": "strategy_example"}, "event_type": "module.stopped", "level": "INFO", "message": "module strategy_example stopped", "module_id": "strategy_example", "ts": 1770579467.0116944}
+{"data": {"module_id": "strategy_example"}, "event_type": "module.disabled", "level": "INFO", "message": "module strategy_example disabled", "module_id": "strategy_example", "ts": 1770579467.0117278}
+{"data": {"module_id": "ui"}, "event_type": "module.stopped", "level": "INFO", "message": "module ui stopped", "module_id": "ui", "ts": 1770579467.0124803}
+{"data": {"module_id": "ui"}, "event_type": "module.disabled", "level": "INFO", "message": "module ui disabled", "module_id": "ui", "ts": 1770579467.0125117}
+{"data": {"module_id": "web"}, "event_type": "module.stopped", "level": "INFO", "message": "module web stopped", "module_id": "web", "ts": 1770579467.0134304}
+{"data": {"module_id": "web"}, "event_type": "module.disabled", "level": "INFO", "message": "module web disabled", "module_id": "web", "ts": 1770579467.0134628}

@@ -1,0 +1,61 @@
+{
+  "modules": {
+    "archiver": {
+      "enabled": false,
+      "installed_date": "2026-02-07",
+      "installed_version": "1.0.0",
+      "last_error": null,
+      "last_error_ts": 0.0,
+      "last_seen_ts": 1770579467.009921,
+      "last_start_ts": 0.0,
+      "last_stop_ts": 1770579467.0099132,
+      "running": false
+    },
+    "mqtt": {
+      "enabled": false,
+      "installed_date": "2026-02-07",
+      "installed_version": "1.0.0",
+      "last_error": null,
+      "last_error_ts": 0.0,
+      "last_seen_ts": 1770579467.010651,
+      "last_start_ts": 0.0,
+      "last_stop_ts": 1770579467.0106378,
+      "running": false
+    },
+    "strategy_example": {
+      "enabled": false,
+      "installed_date": "2026-02-07",
+      "installed_version": "1.0.0",
+      "last_error": null,
+      "last_error_ts": 0.0,
+      "last_seen_ts": 1770579467.011688,
+      "last_start_ts": 0.0,
+      "last_stop_ts": 1770579467.011674,
+      "running": false
+    },
+    "ui": {
+      "enabled": false,
+      "installed_date": "2026-02-07",
+      "installed_version": "1.0.0",
+      "last_error": null,
+      "last_error_ts": 0.0,
+      "last_seen_ts": 1770579467.0124738,
+      "last_start_ts": 0.0,
+      "last_stop_ts": 1770579467.0124605,
+      "running": false
+    },
+    "web": {
+      "enabled": false,
+      "installed_date": "2026-02-07",
+      "installed_version": "1.0.0",
+      "last_error": null,
+      "last_error_ts": 0.0,
+      "last_seen_ts": 1770579467.013424,
+      "last_start_ts": 0.0,
+      "last_stop_ts": 1770579467.0134099,
+      "running": false
+    }
+  },
+  "schema_version": 1,
+  "updated_ts": 1770580473.196157
+}

@@ -1,0 +1,8 @@
+{
+  "command_prefix": "oa/command",
+  "host": "127.0.0.1",
+  "log_level": "INFO",
+  "port": 1883,
+  "publish_interval": 3.0,
+  "status_topic": "oa/status"
+}

@@ -1,0 +1,59 @@
+{
+  "enabled_modules": [],
+  "event_bus": {
+    "async_publish": true,
+    "enabled": true,
+    "queue_size": 2048,
+    "worker_threads": 1
+  },
+  "diagnostics": {
+    "error_grace_seconds": 60,
+    "heartbeat_stale_seconds": 30
+  },
+  "control_socket": {
+    "group": "oa",
+    "mode": "0660",
+    "path": "/run/oa/oa.sock"
+  },
+  "registry": {
+    "enabled": true,
+    "path": "state/registry.json",
+    "persist_interval_seconds": 5,
+    "restore_on_start": false
+  },
+  "logging": {
+    "console_enabled": true,
+    "console_level": "INFO",
+    "file_enabled": true,
+    "file_path": "logs/oa.log",
+    "format": "%(asctime)s %(levelname)s %(name)s: %(message)s",
+    "level_default": "INFO",
+    "retention_days": 14,
+    "rotation": {
+      "type": "time",
+      "when": "midnight"
+    },
+    "utc_timestamps": false
+  },
+  "logbook": {
+    "enabled": true,
+    "flush_each_write": true,
+    "include_data": true,
+    "max_lines": 5000,
+    "path": "state/events.log"
+  },
+  "services": {
+    "async_call": false,
+    "queue_size": 256,
+    "worker_threads": 1
+  },
+  "modules": {
+    "dependencies": {},
+    "local_enabled": false,
+    "local_package": "modules_local",
+    "sources": {}
+  },
+  "startup": {
+    "validate_config": false
+  }
+}

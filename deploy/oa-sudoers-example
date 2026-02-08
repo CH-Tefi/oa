@@ -1,0 +1,4 @@
+# Example only. Install with visudo if needed.
+# Allow ops group members to run ctl as service user without full shell access.
+
+%oa-ops ALL=(oa) NOPASSWD: /usr/bin/python3 /home/<USER>/Projekte/order_assistant/oa.py ctl *

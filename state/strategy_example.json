@@ -1,0 +1,10 @@
+{
+  "installed_date": "2026-02-07",
+  "installed_version": "1.0.0",
+  "last_upgrade_ts": 0.0,
+  "module_state": {
+    "cycles": 0,
+    "orders_emitted": 0
+  },
+  "state_schema_version": 1
+}
